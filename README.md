@@ -138,7 +138,7 @@ action that needs one.
 | Flag | Purpose |
 | ---- | ------- |
 | `--info` | Detailed `dumpsys` info per matching package, or `aapt` info for a local `.apk` path |
-| `--verbose` / `-v` | With `--info` on a device package, show activities/permissions/flags |
+| `--verbose` / `-v` | With `--info` on a device package, show activities/permissions/flags; with `--list`/`--list-apk`/`--list-aar`, add timestamp, package, versionName, versionCode |
 | `--packages` | Short version + last-update summary per matching package |
 | `--uninstall` | Force-stop, clear data, and uninstall matching packages |
 | `--stop-and-clear` | Force-stop and clear data, then open app-details settings |

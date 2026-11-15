@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from collections import Counter
 from datetime import datetime, timedelta
 
@@ -836,14 +837,7 @@ def apk_install_summary(apk_path):
     (package, versionName, signatures, pkgFlags, file info) so the existing install
     and the new apk can be compared line by line."""
     aapt = _find_aapt()
-    pkg = version_name = version_code = None
-    if aapt:
-        result = subprocess.run([aapt, "dump", "badging", apk_path], capture_output=True, text=True)
-        for line in result.stdout.splitlines():
-            if line.startswith("package:"):
-                fields = dict(re.findall(r"(\w+)='([^']*)'", line))
-                pkg, version_name, version_code = fields.get("name"), fields.get("versionName"), fields.get("versionCode")
-                break
+    pkg, version_name, version_code = _get_apk_badging(aapt, apk_path) if aapt else (None, None, None)
 
     print(colored(f"---- {pkg or os.path.basename(apk_path)} ----", CYAN))
     if pkg:
@@ -998,21 +992,79 @@ def _find_by_ext(directory, ext):
                     st = os.stat(path)
                 except OSError:
                     continue
-                mtime = _format_age(st.st_mtime)
-                rows.append((name, f"{st.st_size:,}", mtime, path))
+                rows.append((name, f"{st.st_size:,}", st.st_mtime, path))
     rows.sort(key=lambda row: row[0].lower())
     return rows
 
 
-def _print_file_list(directory, ext, label):
-    """Prints one find-apk.csh-style section: header, then name/size/mtime/path columns."""
+def _get_apk_badging(aapt, apk_path):
+    """Returns (package, versionName, versionCode) from `aapt dump badging`, each None if unavailable."""
+    result = subprocess.run([aapt, "dump", "badging", apk_path], capture_output=True, text=True)
+    for line in result.stdout.splitlines():
+        if line.startswith("package:"):
+            fields = dict(re.findall(r"(\w+)='([^']*)'", line))
+            return fields.get("name"), fields.get("versionName"), fields.get("versionCode")
+    return None, None, None
+
+
+def _get_aar_manifest_info(aar_path):
+    """Returns (package, versionName, versionCode) from the plain-text AndroidManifest.xml
+    inside an .aar (a zip). AARs usually carry only a package, so the versions are often None."""
+    try:
+        with zipfile.ZipFile(aar_path) as zf:
+            manifest = zf.read("AndroidManifest.xml").decode("utf-8", errors="replace")
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return None, None, None
+
+    def attr(pattern):
+        match = re.search(pattern, manifest)
+        return match.group(1) if match else None
+
+    return (attr(r'\bpackage\s*=\s*"([^"]*)"'),
+            attr(r'android:versionName\s*=\s*"([^"]*)"'),
+            attr(r'android:versionCode\s*=\s*"([^"]*)"'))
+
+
+def _print_file_list(directory, ext, label, verbose=False):
+    """Prints one find-apk.csh-style section: header, then name/size/age/path columns.
+    With verbose, also prints the full timestamp plus package, versionName and versionCode
+    (from aapt for .apk files, from the embedded manifest for .aar files)."""
     print(colored(f"===== {label} ====", YELLOW))
-    rows = _find_by_ext(directory, ext)
-    if not rows:
+    found = _find_by_ext(directory, ext)
+    if not found:
         return
-    widths = [max(len(row[i]) for row in rows) for i in range(3)]
-    for name, size, mtime, path in rows:
-        print(f"  {name.ljust(widths[0])}  {size.rjust(widths[1])}  {mtime.ljust(widths[2])}  {path}")
+
+    if not verbose:
+        rows = [(name, size, _format_age(mtime), path) for name, size, mtime, path in found]
+        widths = [max(len(row[i]) for row in rows) for i in range(3)]
+        for name, size, age, path in rows:
+            print(f"  {name.ljust(widths[0])}  {size.rjust(widths[1])}  {age.ljust(widths[2])}  {path}")
+        return
+
+    aapt = _find_aapt() if ext == ".apk" else None
+    if ext == ".apk" and not aapt:
+        print(colored("  Warning: aapt not found on PATH or under an Android SDK's build-tools; package/version unavailable.", RED))
+
+    header = ("Name", "Size", "Timestamp", "Age", "Package", "versionName", "versionCode", "Path")
+    rows = []
+    for name, size, mtime, path in found:
+        if ext == ".apk":
+            pkg, version_name, version_code = _get_apk_badging(aapt, path) if aapt else (None, None, None)
+        else:
+            pkg, version_name, version_code = _get_aar_manifest_info(path)
+        timestamp = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+        rows.append((name, size, timestamp, _format_age(mtime),
+                     pkg or "-", version_name or "-", version_code or "-", path))
+
+    widths = [max(len(row[i]) for row in rows + [header]) for i in range(len(header) - 1)]
+
+    def fmt(row):
+        cells = [row[i].rjust(widths[i]) if i == 1 else row[i].ljust(widths[i]) for i in range(len(widths))]
+        return "  " + "  ".join(cells) + "  " + row[-1]
+
+    print(colored(fmt(header), CYAN))
+    for row in rows:
+        print(fmt(row))
 
 
 def _find_apks(root, needle=None):
@@ -1091,17 +1143,17 @@ def _resolve_apk_to_install(target):
     return _prompt_apk_choice(matches)
 
 
-def list_apk(directory):
-    _print_file_list(directory, ".apk", "APKs")
+def list_apk(directory, verbose=False):
+    _print_file_list(directory, ".apk", "APKs", verbose)
 
 
-def list_aar(directory):
-    _print_file_list(directory, ".aar", "AAR")
+def list_aar(directory, verbose=False):
+    _print_file_list(directory, ".aar", "AAR", verbose)
 
 
-def list_all(directory):
-    list_aar(directory)
-    list_apk(directory)
+def list_all(directory, verbose=False):
+    list_aar(directory, verbose)
+    list_apk(directory, verbose)
 
 
 # ---------------------------------------------------------------------------
@@ -1480,6 +1532,8 @@ def main():
             and-tool.py --list
             and-tool.py --list-apk build/
             and-tool.py --list-aar build/
+        Add --verbose to also show timestamp, package, versionName, versionCode:
+            and-tool.py --verbose --list
         Report module list, sdk/version fields, AGP/Gradle versions, and last
         build.gradle modification date for every Android project found under the
         current (or given) director(ies):
@@ -1591,7 +1645,7 @@ def main():
 
     parser.add_argument("patterns", nargs="*", default=[], help="Partial package name (substring match, case-insensitive), a path to a local .apk file for --info/--install, a directory to search for --list/--list-apk/--list-aar/--install (defaults to '.'), one or more directories to search for --summary (defaults to '.'), or a partial .apk filename for --install. Defaults to matching every installed package")
     parser.add_argument("--start", action="store_true", help="Launch an installed app using adb, matching pattern. With --install, launches the just-installed apk instead of matching pattern against installed packages. Alone with no pattern, installs an apk found under '.' first, then launches it")
-    parser.add_argument("--verbose", "-v", action="store_true", help="With --info, show fuller dumpsys breakdown: activities, permissions, flags")
+    parser.add_argument("--verbose", "-v", action="store_true", help="With --info, show fuller dumpsys breakdown: activities, permissions, flags. With --list/--list-apk/--list-aar, also show timestamp, package, versionName, versionCode")
     parser.add_argument("--gap-seconds", type=float, default=1.0, metavar="SECS", help="With --log-time, mark gaps of at least SECS between consecutive log lines (default 1.0)")
     parser.add_argument("--collapse-min", type=int, default=5, metavar="N", help="With --log-time, collapse runs of at least N consecutive structurally-identical log lines (default 5); use 0 to disable collapsing")
     parser.add_argument("--version", "-V", action="version", version=f"and-tool {VERSION}")
@@ -1632,11 +1686,11 @@ def main():
         return apk_info(pattern)
 
     if args.action == "list-apk":
-        return list_apk(pattern or ".")
+        return list_apk(pattern or ".", verbose=args.verbose)
     if args.action == "list-aar":
-        return list_aar(pattern or ".")
+        return list_aar(pattern or ".", verbose=args.verbose)
     if args.action == "list":
-        return list_all(pattern or ".")
+        return list_all(pattern or ".", verbose=args.verbose)
     if args.action == "summary":
         return summary(args.patterns or ["."])
 
