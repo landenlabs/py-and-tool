@@ -76,7 +76,8 @@ class ADBTool:
         if echo:
             self._echo_cmd(full_cmd)
         try:
-            result = subprocess.run(full_cmd, capture_output=capture, text=True)
+            # errors="replace": logcat can contain non-UTF-8 bytes, which would otherwise abort the whole read.
+            result = subprocess.run(full_cmd, capture_output=capture, text=True, encoding="utf-8", errors="replace")
             return result.stdout.strip() if capture else None
         except Exception as e:
             print(f"Error running {' '.join(full_cmd)}: {e}")
@@ -510,13 +511,19 @@ class ADBTool:
                 body = []
         flush()
 
-        def matches(entry):
-            haystack = entry["header"] + "\n" + "\n".join(entry["body"])
-            if include and not any(p in haystack for p in include):
+        include = [p.lower() for p in include]
+        exclude = [p.lower() for p in exclude]
+
+        def text_matches(text):
+            text = text.lower()
+            if include and not any(p in text for p in include):
                 return False
-            if exclude and any(p in haystack for p in exclude):
+            if exclude and any(p in text for p in exclude):
                 return False
             return True
+
+        def matches(entry):
+            return text_matches(entry["header"] + "\n" + "\n".join(entry["body"]))
 
         shown = 0
         for key in order:
@@ -534,7 +541,7 @@ class ADBTool:
         if not traces:
             print(colored("---- Show Error logs with 'java' ----", YELLOW))
             for line in self._run_cmd(["logcat", "-d", "*:E"]).splitlines():
-                if "java" in line:
+                if "java" in line and text_matches(line):
                     print(line)
         elif shown == 0:
             print(colored("---- No traces matched the given --trace filter ----", YELLOW))
@@ -1609,7 +1616,7 @@ def main():
         metavar="[!]PATTERN",
         help="trace action using adb (accepts any unambiguous prefix): show FATAL EXCEPTION crash traces from logcat, "
         "deduped to the most recent occurrence of each (preceded by a count when there were duplicates). Repeat "
-        "--trace PATTERN to only show traces whose text contains PATTERN (OR'd together), or --trace '!PATTERN' to "
+        "--trace PATTERN to only show traces whose text contains PATTERN (case-insensitive, OR'd together), or --trace '!PATTERN' to "
         "exclude traces containing PATTERN; include and exclude filters can be combined. With no PATTERN, shows all traces",
     )
     actions.add_argument("--wifi-adb", dest="wifi_adb", choices=["on", "off"], help="Enable or disable adb over wifi on the connected device. Can be combined with --start to launch an app right after toggling")
