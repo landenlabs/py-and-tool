@@ -24,6 +24,7 @@ import tempfile
 import time
 import zipfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 VERSION = "v6.08.11"
@@ -36,6 +37,15 @@ RESET = "\033[00m"
 
 def colored(msg, color):
     return f"{color}{msg}{RESET}"
+
+
+def _human_size(n):
+    """Bytes as B/KB/MB/GB (1024-based)."""
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return str(n)
 
 
 def _play_prompt_sound():
@@ -215,13 +225,167 @@ class ADBTool:
             for line in result:
                 print(line.strip())
 
-    def packages(self, pattern):
-        """Short version + last-update summary per matching package."""
-        for pkg in self._get_packages(pattern):
-            dumpsys = self._run_cmd(["shell", "dumpsys", "package", pkg]).splitlines()
-            version = next((line for line in dumpsys if "versionName" in line), "Unknown")
-            last_update = next((line for line in dumpsys if "last" in line), "Unknown")
-            print(f"{pkg}\n  {version.strip()}\n  {last_update.strip()}\n")
+    def _sh(self, command, stdin=None, timeout=300):
+        """Runs a device shell command (optionally feeding stdin, e.g. to 'sh -s'),
+        returning stdout + stderr so run-as refusals are visible."""
+        try:
+            result = subprocess.run(self.adb_cmd + ["shell", command], input=stdin if stdin is not None else "",
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+            return (result.stdout + result.stderr).replace("\r", "")
+        except Exception as e:
+            print(colored(f"Error running adb shell {command}: {e}", RED))
+            return ""
+
+    def _package_table(self, pkgs):
+        """pkg -> {code, name, date, installed, installer, target, debug, system, size, apks}
+        for every pkg in pkgs, gathered with a handful of device commands (one dumpsys,
+        pm list -f, and a single stat over every apk) instead of one dumpsys per package."""
+        info = {p: {"pkg": p, "files": {}} for p in pkgs}
+        dir2pkg = {}
+        listing = self._sh("pm list packages -f </dev/null; pm list packages -f -a </dev/null")
+        for line in listing.splitlines():
+            if not line.startswith("package:") or "=" not in line:
+                continue
+            path, pkg = line[len("package:"):].rsplit("=", 1)  # apk paths can contain '='
+            pkg = pkg.strip()
+            if pkg in info and "dir" not in info[pkg]:
+                d = path.rsplit("/", 1)[0]
+                info[pkg]["dir"] = d
+                dir2pkg[d] = pkg
+
+        script = "dumpsys package packages </dev/null | grep -E '^ +(Package \\[|versionCode=|versionName=|" \
+                 "lastUpdateTime=|firstInstallTime=|installerPackageName=|flags=)'\n"
+        if dir2pkg:
+            script += "stat -c '@@F %s %n' " + " ".join(shlex.quote(d) + "/*.apk" for d in dir2pkg) + " 2>/dev/null\n"
+        cur = None
+        seen = set()
+        for line in self._sh("sh -s", stdin=script, timeout=600).splitlines():
+            if line.startswith("@@F "):
+                parts = line[4:].split(" ", 1)
+                if len(parts) == 2 and parts[0].isdigit() and "/" in parts[1]:
+                    d, n = parts[1].rsplit("/", 1)
+                    if d in dir2pkg:
+                        info[dir2pkg[d]]["files"][n] = int(parts[0])
+                continue
+            ls = line.strip()
+            m = re.match(r"Package \[([^\]]+)\]", ls)
+            if m:
+                # first section only (later ones are hidden/system copies)
+                name = m.group(1)
+                cur = info.get(name) if name not in seen else None
+                seen.add(name)
+                continue
+            if cur is None:
+                continue
+            if ls.startswith("versionCode="):
+                m = re.match(r"versionCode=(\d+)", ls)
+                if m:
+                    cur["code"] = int(m.group(1))
+                t = re.search(r"targetSdk=(\d+)", ls)
+                if t:
+                    cur["target"] = int(t.group(1))
+            elif ls.startswith("versionName="):
+                cur["name"] = ls.split("=", 1)[1]
+            elif ls.startswith("lastUpdateTime="):
+                cur["date"] = ls.split("=", 1)[1][:16]
+            elif ls.startswith("firstInstallTime="):
+                cur["installed"] = ls.split("=", 1)[1][:16]
+            elif ls.startswith("installerPackageName="):
+                cur["installer"] = ls.split("=", 1)[1]
+            elif ls.startswith("flags="):
+                cur["debug"] = "DEBUGGABLE" in ls
+                cur["system"] = bool(re.search(r"\bSYSTEM\b", ls))
+
+        for e in info.values():
+            files = e.pop("files")
+            e.pop("dir", None)
+            if files:
+                e.update(size=sum(files.values()), apks=len(files))
+        return info
+
+    def _storage_locked(self):
+        """True if user 0 has not been unlocked since boot: credential-encrypted
+        app data (/data/user/0) is unavailable, even to run-as."""
+        return "0=RUNNING_LOCKED" in self._sh("dumpsys user | grep -m1 'Started users state'", timeout=30)
+
+    def _add_data_sizes(self, info):
+        """Adds cache_b/cache_files/data_b (or runas_err/locked) to the debuggable
+        entries of info, one run-as per app, in parallel."""
+        dbg = [p for p, e in info.items() if e.get("debug")]
+        if not dbg:
+            return
+        if self._storage_locked():
+            print(colored("Warning: phone not unlocked since boot; app data is encrypted and unreadable. "
+                          "Unlock the screen once, then rerun for cache/data sizes.", YELLOW))
+            for p in dbg:
+                info[p]["locked"] = True
+            return
+
+        def sizes(pkg):
+            return pkg, self._sh(f"run-as {pkg} sh -c 'du -sk cache 2>/dev/null | cut -f1; "
+                                 f"find cache -type f 2>/dev/null | wc -l; du -sk . 2>/dev/null | cut -f1'",
+                                 timeout=120)
+
+        with ThreadPoolExecutor(8) as ex:
+            for pkg, out in ex.map(sizes, dbg):
+                if out.startswith("run-as:"):
+                    info[pkg]["runas_err"] = out.strip().splitlines()[0]
+                    continue
+                nums = [int(x) for x in out.split() if x.isdigit()][:3] + [0, 0, 0]
+                info[pkg].update(cache_b=nums[0] * 1024, cache_files=nums[1], data_b=nums[2] * 1024)
+
+    def packages(self, pattern, verbose=False):
+        """Table of matching packages: version, versionCode, apk size/count, last
+        update, targetSdk, installer, system flag. verbose adds debuggable plus
+        cache/data sizes of debuggable apps (via run-as), mirroring apk_sync.py --packages."""
+        pkgs = self._get_packages(pattern)
+        if not pkgs:
+            print(colored(f"No installed package matches '{pattern}'.", RED))
+            return
+        info = self._package_table(pkgs)
+        if verbose:
+            self._add_data_sizes(info)
+        rows = sorted(info.values(), key=lambda r: r["pkg"])
+
+        def cut(v, n):
+            return v if len(v) <= n else v[: n - 2] + ".."
+
+        cols = [("PACKAGE", lambda r: cut(r["pkg"], 48)),
+                ("VERSION", lambda r: cut(r.get("name") or "-", 18)),
+                ("CODE", lambda r: str(r.get("code", "-"))),
+                ("SIZE", lambda r: _human_size(r["size"]) if "size" in r else "-"),
+                ("APKS", lambda r: str(r.get("apks", "-"))),
+                ("UPDATED", lambda r: r.get("date", "-")),
+                ("TGT", lambda r: str(r.get("target", "-"))),
+                ("SYS", lambda r: "yes" if r.get("system") else "-"),
+                ("INSTALLER", lambda r: r.get("installer") or "-")]
+        if verbose:
+            cols += [("INSTALLED", lambda r: r.get("installed", "-")),
+                     ("DEBUG", lambda r: "yes" if r.get("debug") else "-"),
+                     ("CACHE", lambda r: _human_size(r["cache_b"]) if "cache_b" in r
+                      else "locked" if r.get("locked") else "refused" if r.get("runas_err") else "-"),
+                     ("FILES", lambda r: str(r["cache_files"]) if "cache_b" in r else "-"),
+                     ("DATA", lambda r: _human_size(r["data_b"]) if "data_b" in r else "-")]
+        table = [[h for h, _ in cols]] + [[f(r) for _, f in cols] for r in rows]
+        widths = [max(len(row[i]) for row in table) for i in range(len(cols))]
+        right = {"CODE", "SIZE", "APKS", "TGT", "CACHE", "FILES", "DATA"}
+        for n, row in enumerate(table):
+            line = "  ".join(c.rjust(w) if cols[i][0] in right else c.ljust(w)
+                             for i, (c, w) in enumerate(zip(row, widths))).rstrip()
+            print(colored(line, CYAN) if n == 0 else line)
+
+        total = sum(r.get("size", 0) for r in rows)
+        summary_line = f"--- {len(rows)} package(s), APKs {_human_size(total)}"
+        if verbose:
+            dbg = [r for r in rows if r.get("debug")]
+            summary_line += (f"; debuggable: {len(dbg)}, with cache files: {sum(1 for r in dbg if r.get('cache_files'))}"
+                             f", cache total {_human_size(sum(r.get('cache_b', 0) for r in dbg))}"
+                             f", data total {_human_size(sum(r.get('data_b', 0) for r in dbg))}")
+        print(summary_line)
+        if verbose:
+            for r in rows:
+                if r.get("runas_err") and not r.get("locked"):
+                    print(f"    {r['pkg']}: {r['runas_err']}")
 
     def install(self, target):
         """Installs an apk, returning the installed package name on success, or
@@ -1518,6 +1682,10 @@ def main():
            and-tool.py --info 'com.google.*'
         View fuller info (activities, permissions, flags) for installed apps:
            and-tool.py --verbose --info drop.red
+        Table of matching packages (version, code, apk size, updated, targetSdk, installer):
+           and-tool.py --packages drop.red
+        Add install date, debuggable, and cache/data sizes of debuggable apps:
+           and-tool.py --verbose --packages drop.red
         View info for a local .apk file (no device required):
            and-tool.py --info build/debug/debug.apk
         Stop and clear data for an app:
@@ -1652,7 +1820,7 @@ def main():
 
     parser.add_argument("patterns", nargs="*", default=[], help="Partial package name (substring match, case-insensitive), a path to a local .apk file for --info/--install, a directory to search for --list/--list-apk/--list-aar/--install (defaults to '.'), one or more directories to search for --summary (defaults to '.'), or a partial .apk filename for --install. Defaults to matching every installed package")
     parser.add_argument("--start", action="store_true", help="Launch an installed app using adb, matching pattern. With --install, launches the just-installed apk instead of matching pattern against installed packages. Alone with no pattern, installs an apk found under '.' first, then launches it")
-    parser.add_argument("--verbose", "-v", action="store_true", help="With --info, show fuller dumpsys breakdown: activities, permissions, flags. With --list/--list-apk/--list-aar, also show timestamp, package, versionName, versionCode")
+    parser.add_argument("--verbose", "-v", action="store_true", help="With --info, show fuller dumpsys breakdown: activities, permissions, flags. With --packages, add install date, debuggable, and cache/data sizes of debuggable apps (run-as). With --list/--list-apk/--list-aar, also show timestamp, package, versionName, versionCode")
     parser.add_argument("--gap-seconds", type=float, default=1.0, metavar="SECS", help="With --log-time, mark gaps of at least SECS between consecutive log lines (default 1.0)")
     parser.add_argument("--collapse-min", type=int, default=5, metavar="N", help="With --log-time, collapse runs of at least N consecutive structurally-identical log lines (default 5); use 0 to disable collapsing")
     parser.add_argument("--version", "-V", action="version", version=f"and-tool {VERSION}")
@@ -1710,7 +1878,7 @@ def main():
     if args.action == "uninstall":
         tool.uninstall(pattern)
     elif args.action == "packages":
-        tool.packages(pattern)
+        tool.packages(pattern, verbose=args.verbose)
     elif args.action == "info":
         tool.info(pattern, verbose=args.verbose)
     elif args.action == "stop-and-clear":

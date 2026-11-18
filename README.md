@@ -40,7 +40,11 @@ crash traces from logcat, and base64 encode/decode stdin.
     `pattern` is instead a path to a local `.apk` file, `--info` reads it directly
     with `aapt dump badging` (package/version/permissions/other) — the same as
     `apk-info.csh` — and doesn't need a device attached.
-  - `--packages` — short version + last-update summary per matching package.
+  - `--packages` — table of matching packages: versionName, versionCode, total APK
+    size and split count, last update, targetSdk, system flag, installer, plus a
+    totals line. Add `--verbose` for install date, debuggable flag, and the
+    cache/cache-file-count/data sizes of debuggable apps (via `run-as`) — the same
+    layout as `apk_sync.py --packages`.
   - `--uninstall` — force-stop, clear data, then uninstall matching packages.
   - `--stop-and-clear` — force-stop and clear data for matching packages, then open
     each one's app-details settings screen.
@@ -138,8 +142,8 @@ action that needs one.
 | Flag | Purpose |
 | ---- | ------- |
 | `--info` | Detailed `dumpsys` info per matching package, or `aapt` info for a local `.apk` path |
-| `--verbose` / `-v` | With `--info` on a device package, show activities/permissions/flags; with `--list`/`--list-apk`/`--list-aar`, add timestamp, package, versionName, versionCode |
-| `--packages` | Short version + last-update summary per matching package |
+| `--verbose` / `-v` | With `--info` on a device package, show activities/permissions/flags; with `--packages`, add install date, debuggable, cache/data sizes; with `--list`/`--list-apk`/`--list-aar`, add timestamp, package, versionName, versionCode |
+| `--packages` | Table of version, code, APK size, update date, targetSdk, installer per matching package |
 | `--uninstall` | Force-stop, clear data, and uninstall matching packages |
 | `--stop-and-clear` | Force-stop and clear data, then open app-details settings |
 | `--clear` | Clear the device's logcat buffer |
