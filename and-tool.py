@@ -398,20 +398,19 @@ class ADBTool:
 
         pkg_name = _get_apk_package_name(apk)
         installed = bool(pkg_name and pkg_name in self._get_packages(pkg_name))
-        identical = sig_mismatch = False
-        if installed:
-            identical, sig_mismatch = self._compare_installed_apk(pkg_name, apk)
 
         if installed:
-            print(colored(f"Existing install of {pkg_name}:", CYAN))
-            self.info(pkg_name, verbose=False)
-            print(colored("New apk to install:", CYAN))
-            apk_install_summary(apk)
+            old, identical = self._installed_pkg_details(pkg_name, apk)
+            new = _apk_details(apk)
+            print(colored(f"Existing install of {pkg_name} vs new apk {apk}:", CYAN))
+            warnings = _print_install_comparison(old, new)
             if identical:
                 print(colored(f"Installed {pkg_name} is identical to {apk} - skipping install.", CYAN))
                 return pkg_name
-            if sig_mismatch:
-                print(colored(f"Signing certificate differs from the installed {pkg_name} - a plain install would fail.", RED))
+            for color, msg in warnings:
+                print(colored(msg, color))
+            if warnings:
+                print()
             answer = ask(colored(f"Install {apk} over existing {pkg_name}? [y/N]: ", YELLOW)).strip().lower()
             if answer != "y":
                 print("Skipping install.")
@@ -483,28 +482,46 @@ class ADBTool:
         print(output)
         return output
 
-    def _compare_installed_apk(self, pkg_name, apk):
-        """Pulls the installed apk for pkg_name and compares it against the candidate
-        apk. Returns (identical, sig_mismatch): identical is True if the two apks are
-        byte-for-byte the same, in which case sig_mismatch is always False since a
-        same-apk install can't fail on signing; sig_mismatch is True if their signing
-        cert(s) differ (a plain install would fail). Both default to False (best-effort)
-        if the installed apk can't be pulled or the relevant tool is unavailable,
-        leaving the normal install-then-retry-on-failure flow in install() as the
-        fallback."""
-        installed_apk = self._pull_installed_apk(pkg_name)
-        if not installed_apk:
-            return False, False
-        try:
-            if _files_identical(installed_apk, apk):
-                return True, False
-            old_sig = _get_apk_signature(installed_apk)
-            new_sig = _get_apk_signature(apk)
-        finally:
-            os.remove(installed_apk)
+    def _installed_pkg_details(self, pkg_name, apk):
+        """Collects the installed pkg_name's details for the side-by-side install
+        comparison, as a dict shaped like _apk_details(). Version, installer and
+        pkgFlags come from dumpsys (what the device actually applied); signing certs
+        come from the pulled base apk via apksigner, falling back to dumpsys's
+        signature list if the pull or apksigner fails. Returns (details, identical),
+        identical being True if the installed base apk is byte-for-byte the apk."""
+        details = {"package": pkg_name, "versionName": None, "versionCode": None, "installer": None,
+                   "flags": None, "sha256": None, "short": None, "dumpsys_sigs": None,
+                   "size": None, "modified": None}
+        dumpsys = self._run_cmd(["shell", "dumpsys", "package", pkg_name]).splitlines()
+        patterns = {
+            "versionCode": r"^versionCode=(\d+)",
+            "versionName": r"^versionName=(.*)$",
+            "installer": r"^installerPackageName=(.*)$",
+            "modified": r"^lastUpdateTime=(.*)$",
+            "flags": r"^pkgFlags=\[(.*)\]",
+            "dumpsys_sigs": r"^signatures=PackageSignatures\{.*?signatures:\[([^\]]*)\]",
+        }
+        for line in dumpsys:
+            stripped = line.strip()
+            for key, pattern in patterns.items():
+                match = details[key] is None and re.match(pattern, stripped)
+                if match:
+                    details[key] = match.group(1).strip()
+        if details["flags"] is not None:
+            details["flags"] = details["flags"].split()
+        if details["dumpsys_sigs"]:
+            details["dumpsys_sigs"] = [sig.strip().upper() for sig in details["dumpsys_sigs"].split(",") if sig.strip()]
 
-        sig_mismatch = old_sig is not None and new_sig is not None and old_sig != new_sig
-        return False, sig_mismatch
+        identical = False
+        installed_apk = self._pull_installed_apk(pkg_name)
+        if installed_apk:
+            try:
+                details["size"] = os.path.getsize(installed_apk)
+                identical = _files_identical(installed_apk, apk)
+                details["sha256"], details["short"] = _get_apk_certs(installed_apk)
+            finally:
+                os.remove(installed_apk)
+        return details, identical
 
     def _pull_installed_apk(self, pkg_name):
         """Pulls the installed base apk for pkg_name to a temp file; returns its
@@ -984,53 +1001,131 @@ def _java_bytes_hash(data):
     return h
 
 
-def _get_apk_signature_short_hashes(apk_path):
-    """Returns the signing certs of apk_path as the short hex hashes dumpsys shows in
-    'PackageSignatures{... signatures:[e0c7068c]}', so they can be compared by eye.
-    Uses `apksigner verify --print-certs-pem`; None if unavailable."""
+def _get_apk_certs(apk_path):
+    """Returns (sha256_digests, short_hashes) for apk_path's signing certs from a
+    single `apksigner verify --print-certs-pem` run. sha256_digests are uppercase hex
+    (as newer Android dumpsys shows them); short_hashes are the Java Signature.hashCode()
+    hex older dumpsys shows. Both None if apksigner is unavailable or finds no certs."""
     apksigner = _find_apksigner()
     if not apksigner:
-        return None
+        return None, None
     result = subprocess.run([apksigner, "verify", "--print-certs-pem", apk_path], capture_output=True, text=True)
     if result.returncode != 0:
-        return None
+        return None, None
     pems = re.findall(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", result.stdout, re.DOTALL)
-    hashes = []
+    digests, shorts = [], []
     for pem in pems:
-        short = "%x" % _java_bytes_hash(base64.b64decode("".join(pem.split())))
-        if short not in hashes:
-            hashes.append(short)
-    return hashes or None
+        der = base64.b64decode("".join(pem.split()))
+        digest = hashlib.sha256(der).hexdigest().upper()
+        if digest not in digests:
+            digests.append(digest)
+            shorts.append("%x" % _java_bytes_hash(der))
+    return (digests or None), (shorts or None)
 
 
-def apk_install_summary(apk_path):
-    """Prints a local .apk's details in the same shape as info()'s dumpsys summary
-    (package, versionName, signatures, pkgFlags, file info) so the existing install
-    and the new apk can be compared line by line."""
+def _apk_details(apk_path):
+    """Collects a local apk's details for the side-by-side install comparison:
+    package, versionName/Code, manifest-derived pkgFlags, signing certs, size, mtime."""
     aapt = _find_aapt()
     pkg, version_name, version_code = _get_apk_badging(aapt, apk_path) if aapt else (None, None, None)
-
-    print(colored(f"---- {pkg or os.path.basename(apk_path)} ----", CYAN))
-    if pkg:
-        print(f"  Package [{pkg}]")
-    if version_name is not None:
-        print(f"  versionName={version_name}  versionCode={version_code}")
-    short_sigs = _get_apk_signature_short_hashes(apk_path)
-    if short_sigs:
-        print(f"  signatures=[{', '.join(short_sigs)}]")
-    else:
-        digests = _get_apk_signature(apk_path)
-        if digests:
-            print(f"  signatures(SHA-256)=[{', '.join(sorted(digests))}]")
-    if aapt:
-        flags = _get_apk_manifest_flags(aapt, apk_path)
-        if flags is not None:
-            print(f"  pkgFlags=[ {' '.join(flags)} ]")
+    sha256, short = _get_apk_certs(apk_path)
     st = os.stat(apk_path)
-    print(f"  File info: File: {os.path.abspath(apk_path)}")
-    print(f"  Size: {st.st_size}")
-    print(f"Modify: {datetime.fromtimestamp(st.st_mtime).astimezone().strftime('%Y-%m-%d %H:%M:%S %z')}")
+    return {"package": pkg, "versionName": version_name, "versionCode": version_code, "installer": None,
+            "flags": _get_apk_manifest_flags(aapt, apk_path) if aapt else None,
+            "sha256": sha256, "short": short, "dumpsys_sigs": None, "size": st.st_size,
+            "modified": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")}
+
+
+# pkgFlags _get_apk_manifest_flags() can derive from a manifest; only these are
+# compared, since dumpsys may also report device-assigned ones (SYSTEM, ...).
+_MANIFEST_FLAGS = ("DEBUGGABLE", "HAS_CODE", "ALLOW_CLEAR_USER_DATA", "TEST_ONLY", "ALLOW_BACKUP", "KILL_AFTER_RESTORE")
+
+
+def _signatures_match(old, new):
+    """True/False if the installed (old) and new apk signing certs match, or None if
+    they can't be compared. Prefers certs from the pulled apk, else dumpsys's list
+    (SHA-256 on newer Android, short Java hash on older)."""
+    if not new["sha256"]:
+        return None
+    if old["sha256"]:
+        return set(old["sha256"]) == set(new["sha256"])
+    sigs = old["dumpsys_sigs"]
+    if not sigs:
+        return None
+    if all(len(sig) == 64 for sig in sigs):
+        return set(sigs) == set(new["sha256"])
+    return {sig.lower() for sig in sigs} == set(new["short"] or [])
+
+
+def _print_install_comparison(old, new):
+    """Prints the installed package (old) and the new apk side by side, marking rows
+    that differ, and returns a list of (color, message) warnings for differences that
+    matter: signing certificate, DEBUGGABLE/other manifest flags, version downgrade."""
+    def sig_text(d):
+        sigs = d["sha256"] or d["dumpsys_sigs"]
+        return ", ".join(sig[:16] + "..." if len(sig) > 16 else sig for sig in sigs) if sigs else "?"
+
+    def size_text(d):
+        return f"{d['size']:,}" if d["size"] is not None else "?"
+
+    sig_same = _signatures_match(old, new)
+    rows = [
+        ("versionName", old["versionName"], new["versionName"], None),
+        ("versionCode", old["versionCode"], new["versionCode"], None),
+        ("signature", sig_text(old), sig_text(new), sig_same),
+    ]
+    old_flags, new_flags = set(old["flags"] or []), set(new["flags"] or [])
+    flags_known = old["flags"] is not None and new["flags"] is not None
+    for flag in _MANIFEST_FLAGS:
+        same = (flag in old_flags) == (flag in new_flags) if flags_known else None
+        if flag in old_flags or flag in new_flags or flag == "DEBUGGABLE":
+            rows.append((flag, "yes" if flag in old_flags else "no" if old["flags"] is not None else "?",
+                         "yes" if flag in new_flags else "no" if new["flags"] is not None else "?", same))
+    for flag in sorted(old_flags - set(_MANIFEST_FLAGS)):
+        rows.append((flag, "yes", "", None))
+    rows += [
+        ("installer", old["installer"], "", None),
+        ("size", size_text(old), size_text(new), None),
+        ("updated", old["modified"], new["modified"], None),
+    ]
+
+    def cell(value):
+        return "?" if value is None else str(value)
+
+    w0 = max(len(r[0]) for r in rows)
+    w1 = max([len("Installed")] + [len(cell(r[1])) for r in rows])
+    w2 = max([len("New apk")] + [len(cell(r[2])) for r in rows])
+    print(f"  {'':<{w0}}  {'Installed':<{w1}}  New apk")
+    print(f"  {'-' * w0}  {'-' * w1}  {'-' * w2}")
+    for label, a, b, same in rows:
+        if same is None and label in ("versionName", "versionCode"):
+            same = cell(a) == cell(b)
+        if label in ("versionName", "versionCode"):
+            mark = colored("same", CYAN) if same else colored("changed", YELLOW)
+        else:
+            mark = "" if same is None else colored("same", CYAN) if same else colored("DIFFERENT", RED)
+        print(f"  {label:<{w0}}  {cell(a):<{w1}}  {cell(b):<{w2}}  {mark}".rstrip())
     print()
+
+    warnings = []
+    if sig_same is False:
+        msg = ("WARNING: signing certificate differs from the installed package - a plain install will fail "
+               "(INSTALL_FAILED_UPDATE_INCOMPATIBLE); replacing it requires an uninstall, which erases app data.")
+        warnings.append((RED, msg))
+    elif sig_same is None:
+        warnings.append((YELLOW, "Note: could not compare signing certificates (apksigner unavailable or apk pull failed)."))
+    if flags_known and ("DEBUGGABLE" in old_flags) != ("DEBUGGABLE" in new_flags):
+        warnings.append((RED, "WARNING: DEBUGGABLE differs - installed is %s, new apk is %s." % (
+            "debuggable" if "DEBUGGABLE" in old_flags else "not debuggable",
+            "debuggable" if "DEBUGGABLE" in new_flags else "not debuggable")))
+    if flags_known:
+        other = sorted(f for f in (old_flags ^ new_flags) & set(_MANIFEST_FLAGS) if f != "DEBUGGABLE")
+        if other:
+            warnings.append((YELLOW, f"Note: other pkgFlags differ: {' '.join(other)}"))
+    if old["versionCode"] and new["versionCode"] and old["versionCode"].isdigit() and new["versionCode"].isdigit() \
+            and int(new["versionCode"]) < int(old["versionCode"]):
+        warnings.append((YELLOW, f"Note: new versionCode {new['versionCode']} is a downgrade from {old['versionCode']}."))
+    return warnings
 
 
 def _files_identical(path_a, path_b):
