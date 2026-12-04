@@ -1146,8 +1146,8 @@ def _sha256_file(path):
 
 def _get_apk_manifest_flags(aapt, apk_path):
     """Derives dumpsys-style pkgFlags (DEBUGGABLE, HAS_CODE, ALLOW_CLEAR_USER_DATA,
-    ALLOW_BACKUP, TEST_ONLY) from the manifest's <application> boolean attributes,
-    applying Android's documented defaults for any attribute that's absent."""
+    ALLOW_BACKUP, TEST_ONLY, KILL_AFTER_RESTORE) from the manifest's <application> boolean
+    attributes, applying Android's documented defaults for any attribute that's absent."""
     defaults = {"debuggable": False, "hasCode": True, "allowClearUserData": True, "allowBackup": True, "testOnly": False,
                 "killAfterRestore": True}
     # Ordered by ApplicationInfo flag bit value, matching dumpsys's pkgFlags order.
@@ -1158,8 +1158,16 @@ def _get_apk_manifest_flags(aapt, apk_path):
     if result.returncode != 0:
         return None
 
+    # Matched by android:attr resource ID rather than name, since obfuscated apks can
+    # have the attribute names stripped (aapt then prints "A: :(0x0101000f)=...").
+    attr_ids = {0x0101000f: "debuggable", 0x0101000c: "hasCode", 0x01010005: "allowClearUserData",
+                0x01010280: "allowBackup", 0x01010272: "testOnly", 0x0101029c: "killAfterRestore"}
+    backup_agent_id = 0x0101027f
+
     values = dict(defaults)
+    has_backup_agent = False
     app_indent = None
+    attr_indent = None
     for line in result.stdout.splitlines():
         stripped = line.lstrip()
         indent = len(line) - len(stripped)
@@ -1167,14 +1175,28 @@ def _get_apk_manifest_flags(aapt, apk_path):
             if stripped.startswith("E: application"):
                 app_indent = indent
             continue
-        if stripped.startswith("E: ") and indent <= app_indent:
-            break
-        match = re.match(r"A: android:(\w+)\(0x[0-9a-fA-F]+\)=\(type 0x12\)(0x[0-9a-fA-F]+)", stripped)
-        if match and match.group(1) in defaults:
-            values[match.group(1)] = match.group(2) != "0x0"
+        if stripped.startswith("E: ") and (indent <= app_indent or attr_indent is None):
+            break  # past <application>, or it has no attributes of its own before its first child
+        if not stripped.startswith("A: "):
+            continue
+        # Only the <application> element's own attributes, not its children's. Its attributes
+        # are listed before any child element, so the first one fixes their indent depth.
+        if attr_indent is None:
+            attr_indent = indent
+        if indent != attr_indent:
+            continue
+        match = re.match(r"A: [^(]*\((0x[0-9a-fA-F]+)\)=(?:\(type 0x12\)(0x[0-9a-fA-F]+))?", stripped)
+        if not match:
+            continue
+        attr_id = int(match.group(1), 16)
+        if attr_id == backup_agent_id:
+            has_backup_agent = True
+        elif attr_id in attr_ids and match.group(2):
+            values[attr_ids[attr_id]] = match.group(2) != "0x0"
 
-    # Android only honors killAfterRestore when backup is allowed.
-    values["killAfterRestore"] = values["killAfterRestore"] and values["allowBackup"]
+    # The package parser only sets KILL_AFTER_RESTORE when backup is allowed AND the app
+    # declares an android:backupAgent; without an agent, killAfterRestore is ignored.
+    values["killAfterRestore"] = values["killAfterRestore"] and values["allowBackup"] and has_backup_agent
     return [flag_names[key] for key in flag_names if values[key]]
 
 
