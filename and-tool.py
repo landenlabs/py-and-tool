@@ -1778,6 +1778,342 @@ def clean_gradle(directories):
         _run_gradle_clean(target)
 
 
+# ---- --device: attached device report ------------------------------------
+
+_DEVICE_PROPS = (
+    "ro.product.manufacturer", "ro.product.model", "ro.product.device", "ro.build.version.release",
+    "ro.build.version.sdk", "ro.build.version.security_patch", "ro.build.display.id", "ro.build.type",
+    "ro.hardware", "ro.board.platform", "ro.soc.manufacturer", "ro.soc.model", "ro.product.cpu.abi",
+    "ro.kernel.qemu", "sys.usb.config",
+)
+
+# One adb round-trip per device: each section is introduced by an '@@name' marker line.
+_DEVICE_SCRIPT = (
+    "for p in " + " ".join(_DEVICE_PROPS) + "; do echo \"$p=$(getprop $p)\"; done\n"
+    "echo @@meminfo; head -3 /proc/meminfo\n"
+    "echo @@df; df -k /data 2>/dev/null | tail -1\n"
+    "echo @@nproc; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo\n"
+    "echo @@wm; wm size 2>/dev/null; wm density 2>/dev/null\n"
+    "echo @@display; dumpsys display 2>/dev/null | grep -m1 mBaseDisplayInfo\n"
+    "echo @@battery; dumpsys battery 2>/dev/null\n"
+    "echo @@cycle; cat /sys/class/power_supply/battery/cycle_count 2>/dev/null\n"
+    "echo @@wifi_on; settings get global wifi_on 2>/dev/null\n"
+    "echo @@wifi; dumpsys wifi 2>/dev/null | grep -m1 'mWifiInfo SSID'\n"
+    "echo @@uptime; cat /proc/uptime\n"
+)
+
+_BATTERY_STATUS = {"1": "unknown", "2": "charging", "3": "discharging", "4": "not charging", "5": "full"}
+_BATTERY_HEALTH = {"1": "unknown", "2": "good", "3": "overheat", "4": "dead", "5": "over voltage",
+                   "6": "unspecified failure", "7": "cold"}
+_RAM_CLASSES_GB = (0.5, 1, 1.5, 2, 3, 4, 6, 8, 10, 12, 16, 18, 24, 32, 48, 64)
+
+
+def _list_adb_devices():
+    """Parses 'adb devices -l' -> [(serial, state, {usb, product, model, device, transport_id})]."""
+    try:
+        output = subprocess.run(["adb", "devices", "-l"], capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        print(colored("adb not found on PATH.", RED))
+        return []
+    devices = []
+    for line in output.splitlines()[1:]:
+        parts = line.split()
+        if not parts or line.startswith("*"):
+            continue
+        attrs, state_words = {}, []
+        for part in parts[1:]:
+            key, sep, value = part.partition(":")
+            if sep and key in ("usb", "product", "model", "device", "transport_id"):
+                attrs[key] = value
+            else:
+                state_words.append(part)
+        devices.append((parts[0], " ".join(state_words), attrs))
+    return devices
+
+
+def _parse_device_sections(output):
+    """Splits _DEVICE_SCRIPT output into {'props': {...}, section_name: text}."""
+    sections, props, current, lines = {}, {}, None, []
+    for line in output.replace("\r", "").splitlines():
+        if line.startswith("@@"):
+            if current:
+                sections[current] = "\n".join(lines).strip()
+            current, lines = line[2:].strip(), []
+        elif current is None:
+            key, sep, value = line.partition("=")
+            if sep:
+                props[key.strip()] = value.strip()
+        else:
+            lines.append(line)
+    if current:
+        sections[current] = "\n".join(lines).strip()
+    sections["props"] = props
+    return sections
+
+
+def _probe_device(serial):
+    try:
+        result = subprocess.run(["adb", "-s", serial, "shell", _DEVICE_SCRIPT], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=60)
+        return _parse_device_sections(result.stdout)
+    except subprocess.TimeoutExpired:
+        return {"props": {}, "error": "timed out querying device"}
+
+
+def _usb_speed_label(speed_text):
+    """'480 Mb/s' -> '480 Mb/s (USB 2.0 High Speed)'."""
+    match = re.search(r"([\d.]+)\s*([GM])b", speed_text or "", re.I)
+    if not match:
+        return speed_text
+    mbps = float(match.group(1)) * (1000 if match.group(2).upper() == "G" else 1)
+    if mbps <= 1.5:
+        label = "USB 1.x Low Speed"
+    elif mbps <= 12:
+        label = "USB 1.x Full Speed"
+    elif mbps <= 480:
+        label = "USB 2.0 High Speed"
+    elif mbps <= 5000:
+        label = "USB 3.x SuperSpeed 5 Gbps"
+    elif mbps <= 10000:
+        label = "USB 3.x SuperSpeed+ 10 Gbps"
+    else:
+        label = "USB 3.2/4 %g Gbps" % (mbps / 1000)
+    return f"{speed_text} ({label})"
+
+
+def _host_usb_info():
+    """serial -> {'speed': str, 'power': str} for USB devices seen by the host (macOS or Linux)."""
+    info = {}
+    if sys.platform == "darwin":
+        import json
+        for data_type in ("SPUSBHostDataType", "SPUSBDataType"):
+            try:
+                out = subprocess.run(["system_profiler", "-json", data_type], capture_output=True, text=True,
+                                     timeout=30).stdout
+                tree = json.loads(out or "{}")
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                continue
+
+            def walk(node):
+                if isinstance(node, dict):
+                    serial = node.get("USBDeviceKeySerialNumber") or node.get("serial_num")
+                    speed = node.get("USBDeviceKeyLinkSpeed") or node.get("speed") or node.get("device_speed")
+                    if serial and speed:
+                        info[serial] = {"speed": str(speed).replace("Up to ", ""),
+                                        "power": node.get("USBDeviceKeyPowerAllocation", "")}
+                    for value in node.values():
+                        walk(value)
+                elif isinstance(node, list):
+                    for value in node:
+                        walk(value)
+
+            walk(tree)
+            if info:
+                break
+    elif sys.platform.startswith("linux"):
+        for serial_path in glob.glob("/sys/bus/usb/devices/*/serial"):
+            base = os.path.dirname(serial_path)
+            serial, speed = _read_text(serial_path).strip(), _read_text(os.path.join(base, "speed")).strip()
+            if serial and speed:
+                max_power = _read_text(os.path.join(base, "bMaxPower")).strip()
+                info[serial] = {"speed": f"{speed} Mb/s", "power": max_power}
+    return info
+
+
+def _fmt_duration(seconds):
+    seconds = int(seconds)
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    return (f"{days}d " if days else "") + f"{hours}h {rem // 60}m"
+
+
+def _device_memory_line(meminfo):
+    values = {m.group(1): int(m.group(2)) * 1024 for m in re.finditer(r"^(\w+):\s+(\d+) kB", meminfo, re.M)}
+    total = values.get("MemTotal")
+    if not total:
+        return None
+    gib = total / 1024 ** 3
+    ram_class = next((c for c in _RAM_CLASSES_GB if c >= gib), None)
+    line = f"{_human_size(total)} usable" + (f" (~{ram_class:g} GB device)" if ram_class else "")
+    if "MemAvailable" in values:
+        line += f", {_human_size(values['MemAvailable'])} available"
+    return line
+
+
+def _device_storage_line(df_line):
+    fields = df_line.split()
+    if len(fields) >= 4 and fields[1].isdigit() and fields[3].isdigit():
+        total, free = int(fields[1]) * 1024, int(fields[3]) * 1024
+        return f"/data {_human_size(total)} total, {_human_size(free)} free ({free * 100 // max(total, 1)}%)"
+    return None
+
+
+def _device_screen_line(wm, display):
+    size = re.search(r"Physical size: (\d+)x(\d+)", wm)
+    override = re.search(r"Override size: (\d+x\d+)", wm)
+    density = re.search(r"Physical density: (\d+)", wm)
+    real = re.search(r"real (\d+) x (\d+)", display)
+    w, h = (int(size.group(1)), int(size.group(2))) if size else \
+        ((int(real.group(1)), int(real.group(2))) if real else (None, None))
+    if not w:
+        return None
+    parts = [f"{w}x{h} px"]
+    if override:
+        parts[0] += f" (override {override.group(1)})"
+    if density:
+        parts.append(f"{density.group(1)} dpi (density)")
+    xy_dpi = re.search(r"density \d+ \(([\d.]+) x ([\d.]+)\) dpi", display)
+    if xy_dpi and real:
+        xdpi, ydpi = float(xy_dpi.group(1)), float(xy_dpi.group(2))
+        rw, rh = int(real.group(1)), int(real.group(2))
+        if xdpi > 0 and ydpi > 0:
+            wi, hi = rw / xdpi, rh / ydpi
+            parts.append(f'{(wi * wi + hi * hi) ** 0.5:.1f}" diagonal ({wi:.1f}" x {hi:.1f}")')
+    rates = sorted({float(r) for r in re.findall(r"fps=([\d.]+)", display)}, reverse=True)
+    if rates:
+        parts.append("/".join(f"{r:g}" for r in rates) + " Hz")
+    return ", ".join(parts)
+
+
+def _device_battery_line(battery, cycle_text):
+    fields = {}
+    for line in battery.splitlines():
+        match = re.match(r"^  ([A-Za-z][\w ]*?):\s*(.*)$", line)
+        if match and match.group(1) not in fields:
+            fields[match.group(1)] = match.group(2).strip()
+    if "level" not in fields:
+        return None, None
+    level = int(fields["level"]) * 100 // max(int(fields.get("scale", "100") or 100), 1)
+    status = _BATTERY_STATUS.get(fields.get("status"), fields.get("status", "?"))
+    health = _BATTERY_HEALTH.get(fields.get("health"), fields.get("health", "?"))
+    parts = [f"{level}% {status}", f"health {health}"]
+    temp = fields.get("temperature", "")
+    if temp.lstrip("-").isdigit():
+        parts.append(f"{int(temp) / 10:.1f}°C")
+    volt = fields.get("voltage", "")
+    if volt.isdigit():
+        parts.append(f"{int(volt) / 1000 if int(volt) > 100 else int(volt):.2f} V")
+    if fields.get("technology"):
+        parts.append(fields["technology"])
+    powered = [name for name in ("AC", "USB", "Wireless", "Dock") if fields.get(f"{name} powered") == "true"]
+    parts.append("powered by " + "+".join(powered) if powered else "on battery")
+    cycles = cycle_text.strip() if cycle_text.strip().isdigit() else None
+    if not cycles:
+        cycle_match = re.search(r"^\s*(?:Charge |Charging )?cycle[ _]count:\s*(\d+)", battery, re.I | re.M)
+        cycles = cycle_match.group(1) if cycle_match and cycle_match.group(1) != "0" else None
+    if cycles:
+        parts.append(f"{cycles} cycles")
+    # Samsung extras: ASOC = remaining capacity vs. design, BSOH = battery state of health.
+    asoc = re.search(r"mSavedBatteryAsoc: \[(\d+)\]", battery)
+    bsoh = re.search(r"mSavedBatteryBsoh: (\d+)", battery)
+    first_use = re.search(r"FirstUseDate: \[(\d{4})(\d{2})(\d{2})\]", battery)
+    if asoc:
+        parts.append(f"capacity {asoc.group(1)}%")
+    if bsoh:
+        parts.append(f"SOH {bsoh.group(1)}%")
+    if first_use:
+        parts.append("in use since " + "-".join(first_use.groups()))
+    color = RED if health not in ("good", "unknown") or level < 15 else (YELLOW if level < 30 else None)
+    return ", ".join(parts), color
+
+
+def _device_wifi_line(wifi_on, wifi):
+    if wifi_on.strip() == "0":
+        return "disabled"
+    state = re.search(r"Supplicant state: (\w+)", wifi)
+    if not state:
+        return "enabled" if wifi_on.strip() else None
+    if state.group(1) != "COMPLETED":
+        return f"enabled, not connected ({state.group(1).lower()})"
+    ssid = re.search(r"SSID: (.*?), BSSID", wifi)
+    parts = [f"connected {ssid.group(1) if ssid else '?'}"]
+    for regex, fmt in ((r"RSSI: (-?\d+)", "{} dBm"), (r"Link speed: (\d+)Mbps", "{} Mbps"),
+                       (r"Frequency: (\d+)MHz", "{} MHz"), (r"Wi-Fi standard: (\w+)", "{}"),
+                       (r"IP: /?([\d.]+)", "IP {}")):
+        match = re.search(regex, wifi)
+        if match:
+            parts.append(fmt.format(match.group(1)))
+    return ", ".join(parts)
+
+
+def _print_device_report(serial, state, attrs, data, usb_host):
+    props = data.get("props", {})
+    model = props.get("ro.product.model") or attrs.get("model", "").replace("_", " ") or "?"
+    print(colored(f"---- {model} ({serial}) ----", CYAN))
+    if state != "device":
+        print(colored(f"  State      {state} -- no details available", RED))
+        print()
+        return
+    if data.get("error"):
+        print(colored(f"  Error      {data['error']}", RED))
+
+    def row(label, value, color=None):
+        if value:
+            text = f"  {label:<10} {value}"
+            print(colored(text, color) if color else text)
+
+    wireless = ":" in serial or "._adb-tls-connect._tcp" in serial
+    emulator = props.get("ro.kernel.qemu") == "1" or serial.startswith("emulator-")
+    kind = "emulator" if emulator else ("wireless adb" if wireless else "usb")
+    row("Device", " ".join(filter(None, [props.get("ro.product.manufacturer"), model,
+                                         f"({props['ro.product.device']})" if props.get("ro.product.device") else ""]))
+        + f" [{kind}]")
+    row("Android", "%s (API %s), build %s, patch %s, %s" % (
+        props.get("ro.build.version.release", "?"), props.get("ro.build.version.sdk", "?"),
+        props.get("ro.build.display.id", "?"), props.get("ro.build.version.security_patch", "?") or "n/a",
+        props.get("ro.build.type", "?")))
+    soc = " ".join(filter(None, [props.get("ro.soc.manufacturer"), props.get("ro.soc.model")]))
+    hw = props.get("ro.hardware", "")
+    board = props.get("ro.board.platform", "")
+    hw_parts = [soc or hw, f"hardware {hw}" if soc and hw and hw != props.get("ro.soc.model") else "",
+                f"board {board}" if board and board not in (hw, props.get("ro.soc.model")) else "",
+                props.get("ro.product.cpu.abi", ""),
+                f"{data['nproc']} cores" if data.get("nproc", "").isdigit() else ""]
+    row("Hardware", ", ".join(p for p in hw_parts if p))
+    row("Memory", _device_memory_line(data.get("meminfo", "")))
+    row("Storage", _device_storage_line(data.get("df", "")))
+    row("Screen", _device_screen_line(data.get("wm", ""), data.get("display", "")))
+    battery, battery_color = _device_battery_line(data.get("battery", ""), data.get("cycle", ""))
+    row("Battery", battery, battery_color)
+    row("WiFi", _device_wifi_line(data.get("wifi_on", ""), data.get("wifi", "")))
+    if kind == "usb":
+        host = usb_host.get(serial)
+        usb_parts = [_usb_speed_label(host["speed"]) if host else "link speed unknown (host did not report it)"]
+        if host and host.get("power"):
+            usb_parts.append(host["power"])
+        if props.get("sys.usb.config"):
+            usb_parts.append(f"functions {props['sys.usb.config']}")
+        row("USB", ", ".join(usb_parts), YELLOW if host and "480" in host["speed"] else None)
+    uptime = data.get("uptime", "").split()
+    if uptime:
+        try:
+            row("Uptime", _fmt_duration(float(uptime[0])))
+        except ValueError:
+            pass
+    print()
+
+
+def device_report(pattern=""):
+    """--device: report OS, model, hardware, memory, screen, battery, wifi and USB details
+    for every attached device (optionally only those whose serial/model contains pattern)."""
+    devices = _list_adb_devices()
+    needle = pattern.lower()
+    if needle:
+        devices = [d for d in devices if needle in d[0].lower() or needle in d[2].get("model", "").lower()]
+    if not devices:
+        print(colored("No devices found." + (f" (matching '{pattern}')" if pattern else ""), RED))
+        return
+    with ThreadPoolExecutor(max_workers=len(devices) + 1) as pool:
+        usb_future = pool.submit(_host_usb_info)
+        probes = [pool.submit(_probe_device, serial) if state == "device" else None
+                  for serial, state, _ in devices]
+        usb_host = usb_future.result()
+        results = [p.result() if p else {} for p in probes]
+    print(f"{len(devices)} device(s) attached\n")
+    for (serial, state, attrs), data in zip(devices, results):
+        _print_device_report(serial, state, attrs, data, usb_host)
+
+
 def do_encode():
     """Base64 encode stdin, one line at a time."""
     for line in sys.stdin:
@@ -1818,6 +2154,11 @@ def main():
             and-tool.py --trace "!com.foo"
         Clear device logs:
             and-tool.py --clear
+        List attached devices with OS/API level, model, hardware, memory,
+        storage, screen size, battery level/health, wifi, USB speed and uptime
+        (optionally only devices whose serial or model contains a pattern):
+            and-tool.py --device
+            and-tool.py --device SM-X510
         Base64 encode/decode stdin:
             and-tool.py --encode < input.txt
         List .apk/.aar files under the current (or given) directory:
@@ -1883,8 +2224,12 @@ def main():
     )
 
     actions = parser.add_mutually_exclusive_group(required=False)
-    for name in ("uninstall", "packages", "info", "stop-and-clear", "clear", "encode", "decode", "list-apk", "list-aar", "list", "install", "summary"):
-        if name == "info":
+    for name in ("uninstall", "packages", "info", "stop-and-clear", "clear", "encode", "decode", "list-apk", "list-aar", "list", "install", "summary", "device"):
+        if name == "device":
+            help_text = ("device action using adb (accepts any unambiguous prefix): list every attached device with its "
+                         "Android/API level, model, hardware, memory, storage, screen size, battery level/health, wifi "
+                         "connection, USB link speed and uptime; optional pattern filters by serial or model")
+        elif name == "info":
             help_text = "info action using adb, or aapt for a local .apk file (accepts any unambiguous prefix)"
         elif name in ("uninstall", "packages", "stop-and-clear", "clear", "install"):
             help_text = f"{name} action using adb (accepts any unambiguous prefix)"
@@ -1977,6 +2322,8 @@ def main():
     if args.action == "info" and pattern and pattern.lower().endswith(".apk") and os.path.isfile(pattern):
         return apk_info(pattern)
 
+    if args.action == "device":
+        return device_report(pattern)
     if args.action == "list-apk":
         return list_apk(pattern or ".", verbose=args.verbose)
     if args.action == "list-aar":

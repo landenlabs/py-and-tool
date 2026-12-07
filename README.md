@@ -49,6 +49,15 @@ crash traces from logcat, and base64 encode/decode stdin.
   - `--stop-and-clear` — force-stop and clear data for matching packages, then open
     each one's app-details settings screen.
   - `--clear` — clear the device's logcat buffer.
+  - `--device` — report every attached device (no device-selection prompt):
+    manufacturer/model, Android version and API level, build and security patch,
+    SoC/hardware/ABI/core count, RAM (plus its nominal size class), `/data`
+    storage, screen resolution/density/physical diagonal/refresh rates, battery
+    level/status/health/temperature/voltage/power source (plus capacity/SOH on
+    Samsung, and cycle count where readable), wifi state/SSID/RSSI/link
+    speed/IP, USB link speed and power (read on the host via `system_profiler`
+    on macOS or `/sys/bus/usb` on Linux), and uptime. An optional pattern limits
+    it to devices whose serial or model contains it.
   - `--trace` — show `FATAL EXCEPTION` crash traces from logcat, falling back to
     generic `java` error lines when there are none. Repeated occurrences of the
     same crash (ignoring the PID, which changes each run) are collapsed to just
@@ -129,6 +138,7 @@ and-tool.py --trace
 and-tool.py --trace com.foo --trace com.bar
 and-tool.py --trace "!com.foo"
 and-tool.py --clear
+and-tool.py --device
 and-tool.py --encode < input.txt
 and-tool.py --summary
 and-tool.py --summary dir1 dir2
@@ -147,6 +157,7 @@ action that needs one.
 | `--uninstall` | Force-stop, clear data, and uninstall matching packages |
 | `--stop-and-clear` | Force-stop and clear data, then open app-details settings |
 | `--clear` | Clear the device's logcat buffer |
+| `--device` | List attached devices: OS/API level, model, hardware, memory, storage, screen size, battery level/health, wifi, USB speed, uptime |
 | `--trace [!]PATTERN` | Show recent crash traces from logcat, deduped to the most recent occurrence of each (repeatable; optional include/`!`exclude substring filter) |
 | `--encode` | Base64 encode stdin, one line at a time |
 | `--decode` | Base64 decode stdin, one line at a time |
