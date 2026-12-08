@@ -1,5 +1,9 @@
 name: Build and Release
 
+# Pushing a v* tag builds a standalone and-tool binary for macOS, Linux and
+# Windows with PyInstaller, smoke-tests each one, and publishes them -- plus
+# and-tool.py itself, which runs anywhere with Python 3.9+ -- as a GitHub Release.
+
 on:
   push:
     tags:
@@ -8,16 +12,28 @@ on:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
+          # macos-latest runners are Apple Silicon, so this binary is arm64-only;
+          # Intel Macs can run the attached and-tool.py instead.
           - os: macos-latest
-            artifact: and-tool
-            icon: icon.icns
+            exe: and-tool
+            asset: and-tool-macos-arm64.tar.gz
+          # Built on the oldest supported Ubuntu so the binary's glibc
+          # requirement is low enough to run on most current distros.
+          - os: ubuntu-22.04
+            exe: and-tool
+            asset: and-tool-linux-x86_64.tar.gz
           - os: windows-latest
-            artifact: and-tool.exe
-            icon: icon.ico
+            exe: and-tool.exe
+            asset: and-tool-windows-x86_64.exe
 
     runs-on: ${{ matrix.os }}
+
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - uses: actions/checkout@v4
@@ -30,16 +46,29 @@ jobs:
         run: pip install -r requirements.txt pyinstaller
 
       - name: Build
-        run: >-
-          pyinstaller --onefile --name and-tool
-          --icon "${{ matrix.icon }}"
-          and-tool.py
+        run: pyinstaller --onefile --name and-tool and-tool.py
+
+      - name: Smoke test
+        run: |
+          dist/${{ matrix.exe }} --version
+          echo "hello" | dist/${{ matrix.exe }} --encodeb64 | dist/${{ matrix.exe }} --decodeb64 | grep -qx hello
+
+      # Upload-artifact drops the executable bit, so the macOS/Linux binaries
+      # are packed in a tar.gz (which keeps it) rather than uploaded bare.
+      - name: Package (macOS / Linux)
+        if: runner.os != 'Windows'
+        run: tar -czf "dist/${{ matrix.asset }}" -C dist "${{ matrix.exe }}"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        run: cp "dist/${{ matrix.exe }}" "dist/${{ matrix.asset }}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: and-tool-${{ matrix.os }}
-          path: dist/${{ matrix.artifact }}
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
 
   release:
     needs: build
@@ -48,14 +77,20 @@ jobs:
       contents: write
 
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+          merge-multiple: true
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            artifacts/and-tool-macos-latest/and-tool
-            artifacts/and-tool-windows-latest/and-tool.exe
+            artifacts/and-tool-macos-arm64.tar.gz
+            artifacts/and-tool-linux-x86_64.tar.gz
+            artifacts/and-tool-windows-x86_64.exe
+            and-tool.py

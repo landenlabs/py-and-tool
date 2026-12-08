@@ -20,7 +20,7 @@
 
 A CLI wrapper around `adb` for common Android device workflows: inspect or uninstall
 packages matching a name pattern, force-stop and clear an app's data, pull recent
-crash traces from logcat, and base64 encode/decode stdin.
+crash traces from logcat, and a simple base64 encoder/decoder for stdin.
 
 **By [LanDen Labs](https://github.com/landenlabs) (2026)**
 
@@ -39,7 +39,15 @@ crash traces from logcat, and base64 encode/decode stdin.
     and a trailing active-activities scan) — the same depth as `adb-info.csh`. If
     `pattern` is instead a path to a local `.apk` file, `--info` reads it directly
     with `aapt dump badging` (package/version/permissions/other) — the same as
-    `apk-info.csh` — and doesn't need a device attached.
+    `apk-info.csh` — and doesn't need a device attached. A local `.aab` (Android App
+    Bundle) is read with `bundletool dump manifest` the same way, plus its modules and
+    native ABIs. For both, a **Signature** section shows whether it verifies
+    (`apksigner` for apks, with the v1/v2/v3/v4 schemes used; `jarsigner` for bundles),
+    and for each signing certificate the owner/issuer DN, serial, validity (expired
+    certificates are flagged), signature and key algorithm, SHA-1 / SHA-256 / MD5
+    fingerprints, and the short Java hash older `dumpsys` shows. The key **alias** comes
+    from the v1 signature block's file name (e.g. `META-INF/KEY0.RSA` → `KEY0`, upper-cased
+    and truncated to 8 chars); v2+-only apks don't record it.
   - `--packages` — table of matching packages: versionName, versionCode, total APK
     size and split count, last update, targetSdk, system flag, installer, plus a
     totals line. Add `--verbose` for install date, debuggable flag, and the
@@ -66,7 +74,8 @@ crash traces from logcat, and base64 encode/decode stdin.
     PATTERN (multiple `--trace` values are OR'd together), or `--trace
     "!PATTERN"` to exclude traces containing PATTERN; include and exclude
     filters can be combined.
-  - `--encode` / `--decode` — base64 encode/decode stdin, one line at a time.
+  - `--encodeb64` / `--decodeb64` — plain base64 encoder / decoder for stdin, one line
+    at a time (ASCII text; nothing Android-specific).
   - `--summary` — scans one or more directory trees (no device needed, defaults to
     `.`) and prints one report per Android Gradle project found: module list,
     `namespace`/`applicationId`/`compileSdk`/`targetSdk`/`versionCode`/`versionName`
@@ -85,13 +94,45 @@ crash traces from logcat, and base64 encode/decode stdin.
 
 ## Requirements
 
-- Python 3.9 or later
-- No third-party packages — uses only the standard library
-- `adb` must be on `PATH` and a device attached (not required for `--encode`/`--decode`,
-  or for `--info` on a local `.apk` file)
-- `aapt` must be on `PATH`, or under an Android SDK's `build-tools/` (checked via
-  `$ANDROID_HOME`, `$ANDROID_SDK_ROOT`, or `~/Library/Android/sdk`) — only needed for
-  `--info` on a local `.apk` file
+Runs on macOS, Windows and Linux. The script uses only the Python standard library
+(Python 3.9 or later, nothing to `pip install`); the prebuilt binaries from the GitHub
+Release don't need Python at all. The external Android/Java tools below are only needed
+for the actions that use them.
+
+| Tool | Needed for | How and-tool finds it |
+| ---- | ---------- | --------------------- |
+| `adb` (SDK `platform-tools`) | Every device action: `--info`/`--packages` on installed apps, `--install`, `--uninstall`, `--stop-and-clear`, `--clear`, `--trace`, `--log-pid`, `--device`, `--wifi-adb`, `--start` — plus an attached device (USB, or wifi after `--wifi-adb on`) | `PATH`, then `platform-tools/` under `$ANDROID_HOME`, `$ANDROID_SDK_ROOT`, or the default SDK location (`~/Library/Android/sdk` on macOS, `%LOCALAPPDATA%\Android\Sdk` on Windows, `~/Android/Sdk` on Linux) — so a standard Android Studio install works without editing `PATH` |
+| `aapt` (SDK `build-tools`) | `--info` on a local `.apk`, package/version columns of `--list`/`--list-apk --verbose`, and the `--install` side-by-side comparison | `PATH`, then the newest `build-tools/<version>/` under the same SDK locations as `adb` |
+| `apksigner` (SDK `build-tools`) | Signature verification and signing schemes for a local `.apk`, and the `--install` signing-certificate comparison | Same search as `aapt` (`apksigner.bat` on Windows) |
+| `java` | Runs `apksigner`, `bundletool` and `jarsigner` (all Java programs) | `PATH` (or `$JAVA_HOME/bin`) |
+| `bundletool` | Package/version/permissions part of `--info` on a local `.aab` (bundles store the manifest in protobuf form, which `aapt` can't read) | `bundletool` on `PATH` (e.g. `brew install bundletool`), else `java -jar $BUNDLETOOL_JAR` — the usual setup on Windows, pointing at `bundletool-all.jar` |
+| `jarsigner` (from a JDK, not a JRE) | Verifying a local `.aab`'s signature | `PATH` only (`$JAVA_HOME/bin` is not searched) |
+| `gradlew` / `gradlew.bat` | `--clean-gradle` | The wrapper inside each project directory |
+
+No external tools are needed for `--encodeb64`/`--decodeb64`, `--summary`, `--log-time`,
+`--list-aar`, or the plain `--list`/`--list-apk` listing. Signing-certificate details
+(SHA-1/SHA-256/MD5 fingerprints, owner, validity, alias) are parsed with the standard
+library, so `--info` on an `.aab` still shows them without `bundletool`/`jarsigner`.
+
+**When a tool is missing** and-tool prints a readable message instead of a traceback:
+
+- `adb` — every device action exits (status 1) with `Error: adb not found on PATH or under
+  an Android SDK's platform-tools (...)` and a hint to install the SDK Platform-Tools.
+- `aapt` — `--info` on an `.apk` stops with `Error: aapt not found on PATH or under an
+  Android SDK's build-tools.`; `--list-apk --verbose` warns and shows `-` for
+  package/version.
+- `apksigner` — `--info` on an `.apk` warns and falls back to reading the v1/JAR
+  signature block (unverified). Apks signed only with v2+ then show
+  `Certificate unavailable`, since those signatures need `apksigner` to read. The
+  `--install` comparison warns that it couldn't compare signing certificates.
+- `java` — `apksigner`, `bundletool` and `jarsigner` all need it. If it isn't on `PATH`
+  (or is only the macOS stub with no runtime installed), and-tool reports
+  `java not found on PATH (needed by apksigner)` (or `bundletool`/`jarsigner`) and
+  carries on with the same fallbacks as above.
+- `bundletool` — `--info` on an `.aab` warns, then still prints modules, native ABIs and
+  the signature section.
+- `jarsigner` — `--info` on an `.aab` reports `Verified: unknown` but still shows the
+  certificate details.
 
 ---
 
@@ -122,7 +163,25 @@ pyinstaller --onefile --name and-tool and-tool.py
 Both commands use [PyInstaller](https://pyinstaller.org) to produce a self-contained executable.
 
 Pushing a `v*` tag (e.g. `v1.0.0`) triggers `.github/workflows/build.yml`, which builds
-macOS and Windows binaries and publishes them to a GitHub Release automatically.
+and smoke-tests a binary on macOS, Linux and Windows and publishes a GitHub Release with:
+
+| Asset | Runs on |
+| ----- | ------- |
+| `and-tool-macos-arm64.tar.gz` | Apple Silicon Macs |
+| `and-tool-linux-x86_64.tar.gz` | x86-64 Linux (built on Ubuntu 22.04, so glibc 2.35 or newer) |
+| `and-tool-windows-x86_64.exe` | 64-bit Windows 10/11 |
+| `and-tool.py` | Anywhere with Python 3.9+, including Intel Macs |
+
+The macOS/Linux binaries are packed in `.tar.gz` so they keep their execute permission:
+
+```bash
+tar -xzf and-tool-macos-arm64.tar.gz
+./and-tool --version
+```
+
+The binaries aren't code-signed, so macOS Gatekeeper blocks one downloaded with a browser
+until its quarantine flag is cleared (`xattr -d com.apple.quarantine and-tool`), and
+Windows SmartScreen may ask for confirmation (**More info → Run anyway**).
 
 ---
 
@@ -132,6 +191,7 @@ macOS and Windows binaries and publishes them to a GitHub Release automatically.
 and-tool.py --info 'com.google.*'
 and-tool.py --verbose --info drop.red
 and-tool.py --info build/debug/debug.apk
+and-tool.py --info build/outputs/bundle/release/app-release.aab
 and-tool.py --stop-and-clear 'atak'
 and-tool.py --uninstall 'wx2'
 and-tool.py --trace
@@ -139,7 +199,8 @@ and-tool.py --trace com.foo --trace com.bar
 and-tool.py --trace "!com.foo"
 and-tool.py --clear
 and-tool.py --device
-and-tool.py --encode < input.txt
+and-tool.py --encodeb64 < input.txt
+and-tool.py --decodeb64 < encoded.txt
 and-tool.py --summary
 and-tool.py --summary dir1 dir2
 ```
@@ -151,7 +212,7 @@ action that needs one.
 
 | Flag | Purpose |
 | ---- | ------- |
-| `--info` | Detailed `dumpsys` info per matching package, or `aapt` info for a local `.apk` path |
+| `--info` | Detailed `dumpsys` info per matching package, or package/version/permissions plus signing certificate (SHA-1/SHA-256/MD5, owner, validity, alias) for a local `.apk` or `.aab` path |
 | `--verbose` / `-v` | With `--info` on a device package, show activities/permissions/flags; with `--packages`, add install date, debuggable, cache/data sizes; with `--list`/`--list-apk`/`--list-aar`, add timestamp, package, versionName, versionCode |
 | `--packages` | Table of version, code, APK size, update date, targetSdk, installer per matching package |
 | `--uninstall` | Force-stop, clear data, and uninstall matching packages |
@@ -159,8 +220,8 @@ action that needs one.
 | `--clear` | Clear the device's logcat buffer |
 | `--device` | List attached devices: OS/API level, model, hardware, memory, storage, screen size, battery level/health, wifi, USB speed, uptime |
 | `--trace [!]PATTERN` | Show recent crash traces from logcat, deduped to the most recent occurrence of each (repeatable; optional include/`!`exclude substring filter) |
-| `--encode` | Base64 encode stdin, one line at a time |
-| `--decode` | Base64 decode stdin, one line at a time |
+| `--encodeb64` | Base64 encoder: encode stdin, one line at a time |
+| `--decodeb64` | Base64 decoder: decode stdin, one line at a time |
 | `--summary` | Per-project reports for Android Gradle projects found under `pattern` (a directory, defaults to `.`) — no device needed |
 | `--version` | Print version and exit |
 | `--help` | Show full usage and examples |
@@ -175,15 +236,12 @@ and-tool/
 ├── VERSION                      # Bare X.Y.Z, mirrors and-tool.py's VERSION literal
 ├── set-version.bash             # Bump version, commit, tag, push (macOS/Linux)
 ├── set-version.ps1              # Bump version, commit, tag, push (Windows)
-├── icon.png                     # App icon: baked into the release binaries, shown in README
-├── icon.icns                    # App icon baked into the macOS release build
-├── icon.ico                     # App icon baked into the Windows release build
-├── make-icons.py                # Regenerate icon.icns/icon.ico from icon.png
+├── make-icons.py                # Regenerate icon.icns/icon.ico from icon.png (icons not added yet)
 ├── requirements.txt
 ├── README.md
 ├── LICENSE
 ├── screens/                     # Images used in this README
-└── .github/workflows/build.yml  # Tag-triggered build + GitHub Release
+└── .github/workflows/build.yml  # Tag-triggered macOS/Linux/Windows build + GitHub Release
 ```
 
 ---

@@ -72,7 +72,7 @@ def ask(prompt=""):
 
 class ADBTool:
     def __init__(self):
-        self.adb_cmd = ["adb"]
+        self.adb_cmd = [_adb()]
         self._setup_device()
 
     @staticmethod
@@ -95,7 +95,7 @@ class ADBTool:
 
     def _setup_device(self):
         """Identifies connected devices and handles selection if multiple exist."""
-        output = subprocess.run(["adb", "devices"], capture_output=True, text=True).stdout
+        output = subprocess.run([_adb(), "devices"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
         devices = [line.split('\t')[0] for line in output.strip().split('\n')[1:] if 'device' in line or 'unauthorized' in line]
 
         if not devices:
@@ -107,12 +107,12 @@ class ADBTool:
                 print(f"  {i}  {dev}")
             try:
                 choice = int(ask(f"Enter device # (1..{len(devices)}): "))
-                self.adb_cmd = ["adb", "-s", devices[choice - 1]]
+                self.adb_cmd = [_adb(), "-s", devices[choice - 1]]
             except (ValueError, IndexError):
                 print(colored("Invalid selection.", RED))
                 sys.exit(1)
         else:
-            self.adb_cmd = ["adb", "-s", devices[0]]
+            self.adb_cmd = [_adb(), "-s", devices[0]]
 
         model = self._run_cmd(["shell", "getprop", "ro.product.model"])
         print(f"Adb set to: {' '.join(self.adb_cmd)} ({model})\n")
@@ -466,7 +466,7 @@ class ADBTool:
             self._run_cmd(["tcpip", "5555"], capture=False, echo=True)
             time.sleep(1)
             print(f"Connecting to {addr}:5555 ...")
-            connect_cmd = ["adb", "connect", f"{addr}:5555"]
+            connect_cmd = [_adb(), "connect", f"{addr}:5555"]
             self._echo_cmd(connect_cmd)
             subprocess.run(connect_cmd)
         else:
@@ -938,19 +938,77 @@ def _get_apk_package_name(apk_path):
     return None
 
 
+def _sdk_roots():
+    """Candidate Android SDK roots: $ANDROID_HOME, $ANDROID_SDK_ROOT, then the platform's
+    default Android Studio install location."""
+    roots = [os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT")]
+    if sys.platform == "win32":
+        local_appdata = os.environ.get("LOCALAPPDATA")
+        if local_appdata:
+            roots.append(os.path.join(local_appdata, "Android", "Sdk"))
+    elif sys.platform == "darwin":
+        roots.append(os.path.expanduser("~/Library/Android/sdk"))
+    else:
+        roots.append(os.path.expanduser("~/Android/Sdk"))
+    return [r for r in roots if r and os.path.isdir(r)]
+
+
+_ADB_PATH = None
+
+
+def _find_adb():
+    """Locates adb on PATH, falling back to <sdk>/platform-tools; None if not found."""
+    global _ADB_PATH
+    if _ADB_PATH is None:
+        _ADB_PATH = shutil.which("adb") or ""
+        if not _ADB_PATH:
+            exe = "adb.exe" if sys.platform == "win32" else "adb"
+            for sdk_root in _sdk_roots():
+                candidate = os.path.join(sdk_root, "platform-tools", exe)
+                if os.path.isfile(candidate):
+                    _ADB_PATH = candidate
+                    break
+    return _ADB_PATH or None
+
+
+def _adb():
+    """Returns the adb executable path, or exits with a readable message if it can't be found."""
+    adb = _find_adb()
+    if not adb:
+        print(colored("Error: adb not found on PATH or under an Android SDK's platform-tools "
+                      "($ANDROID_HOME, $ANDROID_SDK_ROOT, or the default SDK location).", RED), file=sys.stderr)
+        print("Install the Android SDK Platform-Tools and add the platform-tools folder to PATH.", file=sys.stderr)
+        sys.exit(1)
+    return adb
+
+
+_JAVA_MISSING_RE = re.compile(r"Unable to locate a Java Runtime|No Java runtime present|java: (command )?not found"
+                              r"|'java' is not recognized|JAVA_HOME is not set|No such file or directory.*\bjava\b",
+                              re.IGNORECASE)
+
+
+def _run_java_tool(cmd, label):
+    """Runs a Java-based tool (apksigner, bundletool, jarsigner). Returns (result, problem):
+    problem is a readable reason the tool couldn't run (Java missing, tool failed to start),
+    else None. result is None when the tool wasn't run at all."""
+    if not shutil.which("java") and not os.path.isfile(os.path.join(os.environ.get("JAVA_HOME", ""), "bin",
+                                                                   "java.exe" if sys.platform == "win32" else "java")):
+        return None, f"java not found on PATH (needed by {label}); install a JDK and add its bin folder to PATH"
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return None, f"could not run {label}: {exc}"
+    if result.returncode != 0 and _JAVA_MISSING_RE.search(result.stdout + result.stderr):
+        return result, f"{label} could not start Java (no Java runtime installed?); install a JDK and add it to PATH"
+    return result, None
+
+
 def _find_sdk_tool(name):
     """Locates a build-tool by name on PATH, falling back to the newest Android SDK build-tools dir."""
     tool = shutil.which(name)
     if tool:
         return tool
-
-    sdk_roots = [os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT")]
-    if sys.platform == "win32":
-        local_appdata = os.environ.get("LOCALAPPDATA")
-        if local_appdata:
-            sdk_roots.append(os.path.join(local_appdata, "Android", "Sdk"))
-    else:
-        sdk_roots.append(os.path.expanduser("~/Library/Android/sdk"))
+    sdk_roots = _sdk_roots()
 
     # apksigner ships as a shell script on Unix but a .bat on Windows; aapt/aapt2 get a .exe.
     candidate_names = [name, name + ".exe"] if sys.platform == "win32" else [name]
@@ -979,17 +1037,14 @@ def _find_apksigner():
     return _find_sdk_tool("apksigner")
 
 
-def _get_apk_signature(apk_path):
-    """Returns the set of signing-cert SHA-256 digests for apk_path via `apksigner verify
-    --print-certs`, or None if apksigner is unavailable or reports no certs."""
-    apksigner = _find_apksigner()
-    if not apksigner:
-        return None
-    result = subprocess.run([apksigner, "verify", "--print-certs", apk_path], capture_output=True, text=True)
-    if result.returncode != 0:
-        return None
-    digests = {line.rsplit(":", 1)[1].strip() for line in result.stdout.splitlines() if "SHA-256 digest" in line}
-    return digests or None
+_WARNED = set()
+
+
+def _warn_once(message):
+    """Prints a yellow warning the first time a given message is seen."""
+    if message not in _WARNED:
+        _WARNED.add(message)
+        print(colored(f"Warning: {message}", YELLOW))
 
 
 def _java_bytes_hash(data):
@@ -1009,8 +1064,10 @@ def _get_apk_certs(apk_path):
     apksigner = _find_apksigner()
     if not apksigner:
         return None, None
-    result = subprocess.run([apksigner, "verify", "--print-certs-pem", apk_path], capture_output=True, text=True)
-    if result.returncode != 0:
+    result, problem = _run_java_tool([apksigner, "verify", "--print-certs-pem", apk_path], "apksigner")
+    if problem:
+        _warn_once(problem)
+    if result is None or result.returncode != 0:
         return None, None
     pems = re.findall(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", result.stdout, re.DOTALL)
     digests, shorts = [], []
@@ -1021,6 +1078,268 @@ def _get_apk_certs(apk_path):
             digests.append(digest)
             shorts.append("%x" % _java_bytes_hash(der))
     return (digests or None), (shorts or None)
+
+
+# --- Signing-certificate parsing (stdlib-only DER/ASN.1 reader) ---------------
+
+_OID_NAMES = {
+    "2.5.4.3": "CN", "2.5.4.6": "C", "2.5.4.7": "L", "2.5.4.8": "ST", "2.5.4.9": "STREET",
+    "2.5.4.10": "O", "2.5.4.11": "OU", "2.5.4.5": "SERIALNUMBER", "1.2.840.113549.1.9.1": "EMAILADDRESS",
+    "1.2.840.113549.1.1.1": "RSA", "1.2.840.10045.2.1": "EC", "1.2.840.10040.4.1": "DSA",
+    "1.3.101.112": "Ed25519",
+    "1.2.840.113549.1.1.4": "MD5withRSA", "1.2.840.113549.1.1.5": "SHA1withRSA",
+    "1.2.840.113549.1.1.11": "SHA256withRSA", "1.2.840.113549.1.1.12": "SHA384withRSA",
+    "1.2.840.113549.1.1.13": "SHA512withRSA", "1.2.840.113549.1.1.10": "RSASSA-PSS",
+    "1.2.840.10045.4.1": "SHA1withECDSA", "1.2.840.10045.4.3.2": "SHA256withECDSA",
+    "1.2.840.10045.4.3.3": "SHA384withECDSA", "1.2.840.10045.4.3.4": "SHA512withECDSA",
+    "1.2.840.10040.4.3": "SHA1withDSA", "2.16.840.1.101.3.4.3.2": "SHA256withDSA",
+    "1.2.840.10045.3.1.7": "P-256", "1.3.132.0.34": "P-384", "1.3.132.0.35": "P-521",
+}
+
+
+def _der_tlv(data, pos):
+    """Reads one DER TLV at pos; returns (tag, content_start, content_end)."""
+    tag = data[pos]
+    length = data[pos + 1]
+    pos += 2
+    if length & 0x80:
+        num = length & 0x7F
+        length = int.from_bytes(data[pos:pos + num], "big")
+        pos += num
+    return tag, pos, pos + length
+
+
+def _der_children(data, start, end):
+    """Yields (tag, content_start, content_end, tlv_start) for each TLV in data[start:end]."""
+    pos = start
+    while pos < end:
+        tag, c_start, c_end = _der_tlv(data, pos)
+        yield tag, c_start, c_end, pos
+        pos = c_end
+
+
+def _der_oid(raw):
+    first = raw[0]
+    parts = [str(first // 40), str(first % 40)]
+    value = 0
+    for b in raw[1:]:
+        value = (value << 7) | (b & 0x7F)
+        if not b & 0x80:
+            parts.append(str(value))
+            value = 0
+    return ".".join(parts)
+
+
+def _der_name(data, start, end):
+    """Formats an X.509 Name as an RFC 2253-style DN (most specific RDN first, like keytool)."""
+    rdns = []
+    for _, s_start, s_end, _ in _der_children(data, start, end):           # SET (RDN)
+        for _, a_start, a_end, _ in _der_children(data, s_start, s_end):   # SEQ { OID, value }
+            (_, o_start, o_end, _), (v_tag, v_start, v_end, _) = list(_der_children(data, a_start, a_end))[:2]
+            oid = _der_oid(data[o_start:o_end])
+            raw = data[v_start:v_end]
+            text = raw.decode("utf-16-be" if v_tag == 0x1E else "utf-8", errors="replace")
+            rdns.append(f"{_OID_NAMES.get(oid, oid)}={text}")
+    return ", ".join(reversed(rdns))
+
+
+def _der_time(data, tag, start, end):
+    text = data[start:end].decode("ascii").rstrip("Z")
+    if tag == 0x17:  # UTCTime YYMMDDHHMM[SS]
+        year = int(text[:2])
+        text = ("19" if year >= 50 else "20") + text
+    fmt = "%Y%m%d%H%M%S" if len(text) >= 14 else "%Y%m%d%H%M"
+    return datetime.strptime(text[:14] if len(text) >= 14 else text, fmt)
+
+
+def _parse_x509(der):
+    """Parses the parts of a DER X.509 certificate that matter for app signing.
+    Returns a dict; fingerprints are always present, other fields only if parsing succeeds."""
+    info = {
+        "sha1": hashlib.sha1(der).hexdigest().upper(),
+        "sha256": hashlib.sha256(der).hexdigest().upper(),
+        "md5": hashlib.md5(der).hexdigest().upper(),
+        "short": "%x" % _java_bytes_hash(der),
+    }
+    try:
+        _, c_start, c_end = _der_tlv(der, 0)
+        cert_parts = list(_der_children(der, c_start, c_end))
+        _, t_start, t_end, _ = cert_parts[0]
+        tbs = list(_der_children(der, t_start, t_end))
+        if tbs[0][0] == 0xA0:  # explicit [0] version
+            tbs = tbs[1:]
+        serial, _sig_alg, issuer, validity, subject, spki = tbs[:6]
+        info["serial"] = der[serial[1]:serial[2]].hex().lstrip("0") or "0"
+        info["issuer"] = _der_name(der, issuer[1], issuer[2])
+        info["subject"] = _der_name(der, subject[1], subject[2])
+        (nb_tag, nb_s, nb_e, _), (na_tag, na_s, na_e, _) = list(_der_children(der, validity[1], validity[2]))[:2]
+        info["not_before"] = _der_time(der, nb_tag, nb_s, nb_e)
+        info["not_after"] = _der_time(der, na_tag, na_s, na_e)
+        _, sa_s, sa_e, _ = cert_parts[1]
+        sig_oid = next(_der_children(der, sa_s, sa_e))
+        info["sig_alg"] = _OID_NAMES.get(_der_oid(der[sig_oid[1]:sig_oid[2]]), _der_oid(der[sig_oid[1]:sig_oid[2]]))
+        alg_seq, key_bits = list(_der_children(der, spki[1], spki[2]))[:2]
+        alg_parts = list(_der_children(der, alg_seq[1], alg_seq[2]))
+        key_alg = _OID_NAMES.get(_der_oid(der[alg_parts[0][1]:alg_parts[0][2]]), "?")
+        info["key_alg"] = key_alg
+        if key_alg == "RSA":
+            # BIT STRING: 1 unused-bits byte, then SEQ { INTEGER modulus, INTEGER exponent }
+            _, r_s, r_e = _der_tlv(der, key_bits[1] + 1)
+            mod = next(_der_children(der, r_s, r_e))
+            info["key_size"] = int.from_bytes(der[mod[1]:mod[2]], "big").bit_length()
+        elif key_alg == "EC" and len(alg_parts) > 1 and alg_parts[1][0] == 0x06:
+            info["key_size"] = _OID_NAMES.get(_der_oid(der[alg_parts[1][1]:alg_parts[1][2]]), "?")
+    except (IndexError, ValueError, StopIteration):
+        pass
+    return info
+
+
+def _pkcs7_certs(block):
+    """Returns the DER certificates embedded in a PKCS#7 SignedData block (a v1/JAR
+    signature file such as META-INF/CERT.RSA)."""
+    try:
+        _, ci_s, ci_e = _der_tlv(block, 0)                        # ContentInfo
+        explicit = [c for c in _der_children(block, ci_s, ci_e) if c[0] == 0xA0][0]
+        _, sd_s, sd_e = _der_tlv(block, explicit[1])              # SignedData
+        for tag, c_s, c_e, _ in _der_children(block, sd_s, sd_e):
+            if tag == 0xA0:                                       # [0] IMPLICIT certificates
+                return [block[tlv:end] for _, _, end, tlv in _der_children(block, c_s, c_e)]
+    except (IndexError, ValueError):
+        pass
+    return []
+
+
+def _jar_signers(path):
+    """Returns [(signer_file_name, [cert_info, ...]), ...] for each v1/JAR signature
+    block (META-INF/*.RSA|DSA|EC) in an apk/aab zip. The block's file name comes from
+    the signing key alias (jarsigner/AGP upper-case it and truncate to 8 chars)."""
+    signers = []
+    try:
+        with zipfile.ZipFile(path) as zf:
+            for name in zf.namelist():
+                if re.fullmatch(r"META-INF/[^/]+\.(RSA|DSA|EC)", name, re.IGNORECASE):
+                    certs = [_parse_x509(der) for der in _pkcs7_certs(zf.read(name))]
+                    signers.append((os.path.basename(name), certs))
+    except (zipfile.BadZipFile, OSError):
+        pass
+    return signers
+
+
+def _apksigner_report(apk_path):
+    """Runs `apksigner verify --verbose --print-certs-pem`. Returns (verified, scheme_lines,
+    certs, errors), or a readable reason string if apksigner is unavailable or can't run."""
+    apksigner = _find_apksigner()
+    if not apksigner:
+        return "apksigner not found on PATH or under an Android SDK's build-tools"
+    result, problem = _run_java_tool([apksigner, "verify", "--verbose", "--print-certs-pem", apk_path], "apksigner")
+    if problem:
+        return problem
+    out = result.stdout
+    schemes = [line.strip() for line in out.splitlines() if line.startswith("Verified ")]
+    errors = [line.strip() for line in (out + result.stderr).splitlines() if line.startswith("ERROR")]
+    certs, seen = [], set()
+    for pem in re.findall(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", out, re.DOTALL):
+        der = base64.b64decode("".join(pem.split()))
+        cert = _parse_x509(der)
+        if cert["sha256"] not in seen:
+            seen.add(cert["sha256"])
+            certs.append(cert)
+    rotation = [line.strip() for line in out.splitlines() if "lineage" in line.lower() or "rotation" in line.lower()]
+    return result.returncode == 0, schemes + rotation, certs, errors
+
+
+def _colon_hex(hex_text):
+    return ":".join(hex_text[i:i + 2] for i in range(0, len(hex_text), 2))
+
+
+def _print_cert(cert, indent="    "):
+    if "subject" in cert:
+        print(f"{indent}Owner:      {cert['subject']}")
+        if cert.get("issuer") != cert["subject"]:
+            print(f"{indent}Issuer:     {cert['issuer']}")
+        print(f"{indent}Serial:     {cert['serial']}")
+        expired = cert["not_after"] < datetime.now()
+        until = cert["not_after"].strftime("%Y-%m-%d")
+        print(f"{indent}Valid:      {cert['not_before'].strftime('%Y-%m-%d')} until "
+              + (colored(until + " (EXPIRED)", RED) if expired else until))
+        key = cert.get("key_alg", "?")
+        if cert.get("key_size"):
+            key += f" {cert['key_size']}" + (" bits" if isinstance(cert["key_size"], int) else "")
+        print(f"{indent}Algorithm:  {cert.get('sig_alg', '?')}, key {key}")
+    print(f"{indent}SHA-1:      {_colon_hex(cert['sha1'])}")
+    print(f"{indent}SHA-256:    {_colon_hex(cert['sha256'])}")
+    print(f"{indent}MD5:        {_colon_hex(cert['md5'])}")
+    print(f"{indent}Java hash:  {cert['short']}   (Signature.hashCode(), as older dumpsys shows)")
+    if "Android Debug" in cert.get("subject", ""):
+        print(colored(f"{indent}Note: signed with the Android debug keystore", YELLOW))
+
+
+def _print_alias_lines(signers, indent="    "):
+    """Prints the v1 signer-file name(s) as the key alias hint."""
+    if signers:
+        for name, _ in signers:
+            stem = os.path.splitext(name)[0]
+            print(f"{indent}Alias:      {stem}   (from META-INF/{name}; derived from the key alias, "
+                  "upper-cased, max 8 chars)")
+    else:
+        print(f"{indent}Alias:      not recorded (no v1/JAR signature block; v2+ schemes don't store the alias)")
+
+
+def print_apk_signature(apk_path):
+    """Prints the signing schemes, certificate details/fingerprints, and alias hint for a local apk."""
+    print()
+    print(colored("=== Signature ===", CYAN))
+    signers = _jar_signers(apk_path)
+    report = _apksigner_report(apk_path)
+    if isinstance(report, str):
+        print(colored(f"    {report}.", YELLOW))
+        print(colored("    Showing the v1/JAR signature block only (not verified).", YELLOW))
+        certs = [c for _, cs in signers for c in cs]
+    else:
+        verified, schemes, certs, errors = report
+        print("    Verified:   " + ("yes" if verified else colored("NO - does not verify", RED)))
+        for line in schemes:
+            if line.endswith(": true") or "lineage" in line.lower() or "rotation" in line.lower():
+                print(f"    {line}")
+        for line in errors:
+            print(colored(f"    {line}", RED))
+        if not certs:
+            certs = [c for _, cs in signers for c in cs]
+    _print_alias_lines(signers)
+    if not certs:
+        if isinstance(report, str):
+            print(colored("    Certificate unavailable: no v1/JAR signature block, and v2+ signatures need "
+                          "apksigner to read.", YELLOW))
+        else:
+            print(colored("    No signing certificate found (unsigned apk?).", YELLOW))
+    for i, cert in enumerate(certs, 1):
+        if len(certs) > 1:
+            print(f"    Signer #{i}:")
+        _print_cert(cert)
+
+
+def print_aab_signature(aab_path):
+    """Prints the v1/JAR signature details for a local .aab (bundles only carry JAR signing)."""
+    print()
+    print(colored("=== Signature ===", CYAN))
+    signers = _jar_signers(aab_path)
+    if not signers:
+        print(colored("    Not signed (no META-INF/*.RSA|DSA|EC signature block).", YELLOW))
+        return
+    jarsigner = shutil.which("jarsigner")
+    result, problem = _run_java_tool([jarsigner, "-verify", aab_path], "jarsigner") if jarsigner else (None, None)
+    if not jarsigner:
+        print("    Verified:   unknown (jarsigner not found on PATH; it comes with a JDK - certificate read without verifying)")
+    elif problem:
+        print(f"    Verified:   unknown ({problem}; certificate read without verifying)")
+    else:
+        ok = result.returncode == 0 and "jar verified" in result.stdout
+        print("    Verified:   " + ("yes (jarsigner)" if ok else colored("NO - jarsigner -verify failed", RED)))
+    print("    Scheme:     v1 (JAR signing) - this is the upload key; Play App Signing re-signs installed apks")
+    _print_alias_lines(signers)
+    for name, certs in signers:
+        for cert in certs:
+            _print_cert(cert)
 
 
 def _apk_details(apk_path):
@@ -1244,13 +1563,106 @@ def apk_info(apk_path):
         if re.search(r"(debug|native|testOnly|launchable)", line, re.IGNORECASE):
             print(f"    {line.strip()}")
 
-    signature = _get_apk_signature(apk_path)
-    if signature:
-        print(f"    signatures=[{', '.join(sorted(signature))}]")
-
     flags = _get_apk_manifest_flags(aapt, apk_path)
     if flags is not None:
         print(f"    pkgFlags=[ {' '.join(flags)} ]")
+
+    print_apk_signature(apk_path)
+
+
+_ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+
+
+def _bundletool_cmd():
+    """Returns the command prefix to run bundletool (a wrapper on PATH, or `java -jar` on
+    $BUNDLETOOL_JAR), or None if unavailable."""
+    tool = shutil.which("bundletool")
+    if tool:
+        return [tool]
+    jar = os.environ.get("BUNDLETOOL_JAR")
+    java = shutil.which("java")
+    if jar and os.path.isfile(jar) and java:
+        return [java, "-jar", jar]
+    return None
+
+
+def aab_info(aab_path):
+    """Prints package/version/permission/other info plus signature details for a local
+    .aab (Android App Bundle). The manifest is read via `bundletool dump manifest`
+    because bundles store it in protobuf form, which aapt can't read."""
+    print(aab_path)
+    try:
+        with zipfile.ZipFile(aab_path) as zf:
+            names = zf.namelist()
+    except (zipfile.BadZipFile, OSError) as exc:
+        print(colored(f"Error: not a readable .aab ({exc})", RED))
+        return
+    modules = sorted({n.split("/", 1)[0] for n in names if n.endswith("/manifest/AndroidManifest.xml")})
+
+    bundletool = _bundletool_cmd()
+    manifest = None
+    if not bundletool:
+        print(colored("Warning: bundletool not found on PATH (or $BUNDLETOOL_JAR); package/version/permissions "
+                      "unavailable. Install it with 'brew install bundletool'.", YELLOW))
+    else:
+        result, problem = _run_java_tool(bundletool + ["dump", "manifest", "--bundle", aab_path], "bundletool")
+        xml_start = result.stdout.find("<manifest") if result else -1
+        if problem:
+            print(colored(f"Warning: {problem}; package/version/permissions unavailable.", YELLOW))
+        elif result.returncode != 0 or xml_start < 0:
+            err = (result.stderr.strip().splitlines() or ["unknown error"])[-1]
+            print(colored(f"Error running bundletool dump manifest: {err}", RED))
+        else:
+            import xml.etree.ElementTree as ET
+            try:
+                manifest = ET.fromstring(result.stdout[xml_start:])
+            except ET.ParseError as exc:
+                print(colored(f"Error parsing bundle manifest: {exc}", RED))
+
+    if manifest is not None:
+        a = lambda el, key: el.get(_ANDROID_NS + key)
+        sdk = manifest.find("uses-sdk")
+        print(colored("=== Package ===", CYAN))
+        print(f"    name='{manifest.get('package')}'")
+        if a(manifest, "compileSdkVersion"):
+            print(f"    compileSdkVersion='{a(manifest, 'compileSdkVersion')}'")
+        if sdk is not None:
+            for key in ("minSdkVersion", "targetSdkVersion", "maxSdkVersion"):
+                if a(sdk, key):
+                    print(f"    {key}='{a(sdk, key)}'")
+
+        print()
+        print(colored("=== Version ===", CYAN))
+        print(f"    versionName='{a(manifest, 'versionName')}'")
+        print(f"    versionCode='{a(manifest, 'versionCode')}'")
+
+        print()
+        print(colored("=== Permissions ===", CYAN))
+        perms = sorted({a(el, "name") for tag in ("uses-permission", "uses-permission-sdk-23")
+                        for el in manifest.findall(tag) if a(el, "name")})
+        for perm in perms:
+            print(f"    {perm}")
+
+        print()
+        print(colored("=== Other ===", CYAN))
+        app = manifest.find("application")
+        if app is not None:
+            for key in ("debuggable", "testOnly", "allowBackup", "extractNativeLibs", "usesCleartextTraffic"):
+                if a(app, key) is not None:
+                    print(f"    {key}={a(app, key)}")
+            for activity in app.findall("activity") + app.findall("activity-alias"):
+                for intent in activity.findall("intent-filter"):
+                    actions = {a(x, "name") for x in intent.findall("action")}
+                    cats = {a(x, "name") for x in intent.findall("category")}
+                    if "android.intent.action.MAIN" in actions and "android.intent.category.LAUNCHER" in cats:
+                        print(f"    launchable-activity: name='{a(activity, 'name')}'")
+
+    print(f"    modules=[ {' '.join(modules)} ]")
+    abis = sorted({n.split("/")[2] for n in names if re.match(r"[^/]+/lib/[^/]+/", n)})
+    if abis:
+        print(f"    native-code=[ {' '.join(abis)} ]")
+
+    print_aab_signature(aab_path)
 
 
 def _format_age(mtime_ts):
@@ -1810,11 +2222,8 @@ _RAM_CLASSES_GB = (0.5, 1, 1.5, 2, 3, 4, 6, 8, 10, 12, 16, 18, 24, 32, 48, 64)
 
 def _list_adb_devices():
     """Parses 'adb devices -l' -> [(serial, state, {usb, product, model, device, transport_id})]."""
-    try:
-        output = subprocess.run(["adb", "devices", "-l"], capture_output=True, text=True).stdout
-    except FileNotFoundError:
-        print(colored("adb not found on PATH.", RED))
-        return []
+    output = subprocess.run([_adb(), "devices", "-l"], capture_output=True, text=True,
+                            encoding="utf-8", errors="replace").stdout
     devices = []
     for line in output.splitlines()[1:]:
         parts = line.split()
@@ -1853,7 +2262,7 @@ def _parse_device_sections(output):
 
 def _probe_device(serial):
     try:
-        result = subprocess.run(["adb", "-s", serial, "shell", _DEVICE_SCRIPT], capture_output=True, text=True,
+        result = subprocess.run([_adb(), "-s", serial, "shell", _DEVICE_SCRIPT], capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=60)
         return _parse_device_sections(result.stdout)
     except subprocess.TimeoutExpired:
@@ -2114,14 +2523,14 @@ def device_report(pattern=""):
         _print_device_report(serial, state, attrs, data, usb_host)
 
 
-def do_encode():
-    """Base64 encode stdin, one line at a time."""
+def do_encode_b64():
+    """Base64-encode stdin, one line at a time (a plain base64 text encoder, unrelated to Android)."""
     for line in sys.stdin:
         print(base64.b64encode(line.rstrip().encode("ascii")).decode("ascii"))
 
 
-def do_decode():
-    """Base64 decode stdin, one line at a time."""
+def do_decode_b64():
+    """Base64-decode stdin, one line at a time (a plain base64 text decoder, unrelated to Android)."""
     for line in sys.stdin:
         print(base64.b64decode(line.rstrip().encode("ascii")).decode("ascii"))
 
@@ -2139,8 +2548,10 @@ def main():
            and-tool.py --packages drop.red
         Add install date, debuggable, and cache/data sizes of debuggable apps:
            and-tool.py --verbose --packages drop.red
-        View info for a local .apk file (no device required):
+        View info and signing details (SHA-1/SHA-256, owner, validity, alias) for a
+        local .apk or .aab file (no device required):
            and-tool.py --info build/debug/debug.apk
+           and-tool.py --info build/outputs/bundle/release/app-release.aab
         Stop and clear data for an app:
             and-tool.py --stop-and-clear 'atak'
         Uninstall apps matching a pattern:
@@ -2159,8 +2570,10 @@ def main():
         (optionally only devices whose serial or model contains a pattern):
             and-tool.py --device
             and-tool.py --device SM-X510
-        Base64 encode/decode stdin:
-            and-tool.py --encode < input.txt
+        Base64-encode / base64-decode stdin, one line at a time (plain text
+        helpers, no device required):
+            and-tool.py --encodeb64 < input.txt
+            and-tool.py --decodeb64 < encoded.txt
         List .apk/.aar files under the current (or given) directory:
             and-tool.py --list
             and-tool.py --list-apk build/
@@ -2224,13 +2637,21 @@ def main():
     )
 
     actions = parser.add_mutually_exclusive_group(required=False)
-    for name in ("uninstall", "packages", "info", "stop-and-clear", "clear", "encode", "decode", "list-apk", "list-aar", "list", "install", "summary", "device"):
+    for name in ("uninstall", "packages", "info", "stop-and-clear", "clear", "encodeb64", "decodeb64", "list-apk", "list-aar", "list", "install", "summary", "device"):
         if name == "device":
             help_text = ("device action using adb (accepts any unambiguous prefix): list every attached device with its "
                          "Android/API level, model, hardware, memory, storage, screen size, battery level/health, wifi "
                          "connection, USB link speed and uptime; optional pattern filters by serial or model")
         elif name == "info":
-            help_text = "info action using adb, or aapt for a local .apk file (accepts any unambiguous prefix)"
+            help_text = ("info action using adb, or for a local .apk (aapt + apksigner) or .aab (bundletool) file: "
+                         "package/version/permissions plus signing certificate SHA-1/SHA-256/MD5, owner, validity "
+                         "and key alias (accepts any unambiguous prefix)")
+        elif name == "encodeb64":
+            help_text = ("base64 encoder (no device required): reads stdin and prints each line base64-encoded, "
+                         "one output line per input line (accepts any unambiguous prefix)")
+        elif name == "decodeb64":
+            help_text = ("base64 decoder (no device required): reads base64 text from stdin and prints each line "
+                         "decoded, one output line per input line (accepts any unambiguous prefix)")
         elif name in ("uninstall", "packages", "stop-and-clear", "clear", "install"):
             help_text = f"{name} action using adb (accepts any unambiguous prefix)"
         else:
@@ -2280,7 +2701,7 @@ def main():
         "lines to their first/last entry",
     )
 
-    parser.add_argument("patterns", nargs="*", default=[], help="Partial package name (substring match, case-insensitive), a path to a local .apk file for --info/--install, a directory to search for --list/--list-apk/--list-aar/--install (defaults to '.'), one or more directories to search for --summary (defaults to '.'), or a partial .apk filename for --install. Defaults to matching every installed package")
+    parser.add_argument("patterns", nargs="*", default=[], help="Partial package name (substring match, case-insensitive), a path to a local .apk/.aab file for --info (or .apk for --install), a directory to search for --list/--list-apk/--list-aar/--install (defaults to '.'), one or more directories to search for --summary (defaults to '.'), or a partial .apk filename for --install. Defaults to matching every installed package")
     parser.add_argument("--start", action="store_true", help="Launch an installed app using adb, matching pattern. With --install, launches the just-installed apk instead of matching pattern against installed packages. Alone with no pattern, installs an apk found under '.' first, then launches it")
     parser.add_argument("--verbose", "-v", action="store_true", help="With --info, show fuller dumpsys breakdown: activities, permissions, flags. With --packages, add install date, debuggable, and cache/data sizes of debuggable apps (run-as). With --list/--list-apk/--list-aar, also show timestamp, package, versionName, versionCode")
     parser.add_argument("--gap-seconds", type=float, default=1.0, metavar="SECS", help="With --log-time, mark gaps of at least SECS between consecutive log lines (default 1.0)")
@@ -2306,10 +2727,10 @@ def main():
     if args.clean_gradle_dirs is not None:
         return clean_gradle(args.clean_gradle_dirs)
 
-    if args.action == "encode":
-        return do_encode()
-    if args.action == "decode":
-        return do_decode()
+    if args.action == "encodeb64":
+        return do_encode_b64()
+    if args.action == "decodeb64":
+        return do_decode_b64()
     if args.trace_filters is not None:
         return ADBTool().trace(args.trace_filters)
     if args.log_time_path:
@@ -2319,8 +2740,11 @@ def main():
 
     pattern = args.patterns[0] if args.patterns else ""
 
-    if args.action == "info" and pattern and pattern.lower().endswith(".apk") and os.path.isfile(pattern):
-        return apk_info(pattern)
+    if args.action == "info" and pattern and os.path.isfile(pattern):
+        if pattern.lower().endswith(".apk"):
+            return apk_info(pattern)
+        if pattern.lower().endswith(".aab"):
+            return aab_info(pattern)
 
     if args.action == "device":
         return device_report(pattern)
