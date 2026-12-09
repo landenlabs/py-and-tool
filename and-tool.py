@@ -95,16 +95,22 @@ class ADBTool:
 
     def _setup_device(self):
         """Identifies connected devices and handles selection if multiple exist."""
-        output = subprocess.run([_adb(), "devices"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
-        devices = [line.split('\t')[0] for line in output.strip().split('\n')[1:] if 'device' in line or 'unauthorized' in line]
+        listed = [d for d in _list_adb_devices() if d[1] in ("device", "unauthorized")]
+        devices = [serial for serial, _, _ in listed]
 
         if not devices:
             print(colored("No devices found.", RED))
             sys.exit(1)
         elif len(devices) > 1:
             print("--- Multiple devices ---")
-            for i, dev in enumerate(devices, 1):
-                print(f"  {i}  {dev}")
+            width = max(len(s) for s in devices)
+            for i, (serial, state, attrs) in enumerate(listed, 1):
+                model = attrs.get("model", "").replace("_", " ")
+                extra = " ".join(f"{k}:{attrs[k]}" for k in ("product", "device", "usb") if k in attrs)
+                desc = f"{model:<12} {extra}".rstrip()
+                if state != "device":
+                    desc += colored(f"  [{state}]", RED)
+                print(f"  {i}  {serial:<{width}}  {desc}")
             try:
                 choice = int(ask(f"Enter device # (1..{len(devices)}): "))
                 self.adb_cmd = [_adb(), "-s", devices[choice - 1]]
